@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Bundle
+        run: npm run bundle
+
+      - name: Verify tag matches manifest.json version
+        run: |
+          VERSION=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('manifest.json','utf8')).version)")
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "manifest.json version: $VERSION"
+          echo "tag version: $TAG_VERSION"
+          if [ "$VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match manifest.json version $VERSION"
+            exit 1
+          fi
+
+      - name: Stage release archive
+        run: |
+          VERSION=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('manifest.json','utf8')).version)")
+          rm -rf release staging
+          mkdir -p release staging
+          cp manifest.json staging/manifest.json
+          cp build/server.mjs staging/server.mjs
+          cp LICENSE staging/LICENSE
+          (cd staging && zip -r -X "../release/signal-${VERSION}.zip" manifest.json server.mjs LICENSE)
+          unzip -l "release/signal-${VERSION}.zip"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('manifest.json','utf8')).version)")
+          gh release create "${GITHUB_REF_NAME}" "release/signal-${VERSION}.zip" \
+            --title "Signal ${GITHUB_REF_NAME}" \
+            --generate-notes
