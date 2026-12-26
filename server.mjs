@@ -1092,11 +1092,16 @@ const server = createBridgeServer({
         sentAttachments.push({
           name,
           meta: a.meta ?? `${mimeType.split("/").pop()?.toUpperCase() ?? "FILE"} · ${Math.max(1, Math.round(buffer.length / 1024))} KB`,
-          kind: mimeType.startsWith("image/") ? "image" : "file",
+          kind: ["image", "audio", "voice", "file"].includes(a.kind)
+            ? a.kind
+            : mimeType.startsWith("image/")
+              ? "image"
+              : "file",
           mimeType,
           sizeBytes: buffer.length,
           ...(a.width != null ? { width: Number(a.width) } : {}),
           ...(a.height != null ? { height: Number(a.height) } : {}),
+          ...(a.durationMs != null ? { durationMs: Number(a.durationMs) } : {}),
           id: mediaId,
           url: `/media/${mediaId}`,
         });
