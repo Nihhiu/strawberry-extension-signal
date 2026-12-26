@@ -856,13 +856,17 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const EXT_BY_MIME = {
   "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
   "image/svg+xml": "svg", "image/avif": "avif", "video/mp4": "mp4",
+  "audio/ogg": "ogg", "audio/opus": "opus", "audio/webm": "webm", "audio/mp4": "m4a",
+  "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/aac": "aac", "audio/flac": "flac",
 };
 const MIME_BY_EXT = Object.fromEntries(Object.entries(EXT_BY_MIME).map(([m, e]) => [e, m]));
 
 function mediaFileFor(id, contentType) {
   const safe = String(id).replace(/[^A-Za-z0-9._-]/g, "_");
   const suffix = safe.includes(".") ? safe.split(".").pop() : "";
-  const ext = EXT_BY_MIME[contentType] ?? (suffix && suffix.length <= 5 ? suffix : "bin");
+  // Mimes com parâmetros (ex.: "audio/webm;codecs=opus") resolvem pelo tipo base.
+  const baseMime = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+  const ext = EXT_BY_MIME[baseMime] ?? (suffix && suffix.length <= 5 ? suffix : "bin");
   return join(MEDIA_DIR, `${safe}.${ext}`);
 }
 
@@ -920,9 +924,18 @@ function findAttachmentContext(id) {
   return {};
 }
 
+// voiceNotes: o handler de envio aceita kind="voice" (kind/mimeType/durationMs
+// preservados e enviados ao signal-cli como data URI com o mime original).
+// Esta bridge NÃO transcodifica: webm/opus pode não tocar em todos os clientes
+// Signal — ogg/opus é o formato recomendado. A lista servida soma a capability
+// à de normalize.mjs (com dedupe caso ela já lá esteja).
+const SERVER_CAPABILITIES = CAPABILITIES.includes("voiceNotes")
+  ? [...CAPABILITIES]
+  : [...CAPABILITIES, "voiceNotes"];
+
 const server = createBridgeServer({
   port: PORT,
-  capabilities: CAPABILITIES,
+  capabilities: SERVER_CAPABILITIES,
   handlers: {
     setup: {
       install() {
@@ -1087,6 +1100,9 @@ const server = createBridgeServer({
         }
         const name = String(a.name ?? "imagem").replace(/[;\r\n]/g, "_");
         dataUris.push(`data:${mimeType};filename=${name};base64,${a.dataBase64}`);
+        if (a.kind === "voice") {
+          console.error(`[signal] voice: nota de voz enviada como ${mimeType} via signal-cli (sem transcodificação nesta bridge; ogg/opus é o formato mais compatível)`);
+        }
         const mediaId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         cacheMedia(mediaId, buffer, mimeType);
         sentAttachments.push({
@@ -1345,4 +1361,4 @@ process.stdin.on("close", shutdown);
 process.stdin.on("error", shutdown);
 
 server.listen();
-console.log(`[signal] bridge experimental em http://127.0.0.1:${PORT} (requer signal-cli >= 0.14; sessão em ${SESSION_DIR}; pid=${process.pid} caps=${CAPABILITIES.join(",")})`);
+console.log(`[signal] bridge experimental em http://127.0.0.1:${PORT} (requer signal-cli >= 0.14; sessão em ${SESSION_DIR}; pid=${process.pid} caps=${SERVER_CAPABILITIES.join(",")})`);

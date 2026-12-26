@@ -1,6 +1,6 @@
 {
   "name": "strawberry-extension-signal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Official Strawberry Signal extension (via signal-cli JSON-RPC daemon).",

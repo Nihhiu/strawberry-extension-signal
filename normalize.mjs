@@ -9,7 +9,7 @@ import { signalStylesToMarkers } from "./format.mjs";
 
 export const PROVIDER_ID = "com.strawberry.signal";
 export const PLATFORM_NAME = "Signal";
-export const CAPABILITIES = ["sendText", "media", "reactions", "reply", "edit", "delete", "typing", "groups", "readReceipts"];
+export const CAPABILITIES = ["sendText", "media", "voiceNotes", "reactions", "reply", "edit", "delete", "typing", "groups", "readReceipts"];
 
 /** signal-cli: contactos [{number|uuid, name|profileName}], grupos [{id,name|title,members}] */
 export function contactName(contact, fallback) {
@@ -128,7 +128,11 @@ export function normalizeEnvelope(params, { names = new Map(), groups = new Map(
     return {
       name: a.fileName ?? a.filename ?? a.name ?? "anexo Signal",
       meta: formatAttachmentMeta(mimeType, sizeBytes),
-      ...(mimeType?.startsWith("image/") ? { kind: "image" } : { kind: "file" }),
+      ...(mimeType?.startsWith("image/")
+        ? { kind: "image" }
+        : mimeType?.startsWith("audio/")
+          ? { kind: "audio" }
+          : { kind: "file" }),
       ...(mimeType ? { mimeType } : {}),
       ...(sizeBytes != null ? { sizeBytes: Number(sizeBytes) } : {}),
       ...(a.width != null ? { width: Number(a.width) } : {}),
@@ -219,14 +223,18 @@ export function normalizeEnvelope(params, { names = new Map(), groups = new Map(
  */
 export function typingOf(params, aliases = null) {
   const env = envelopeOf(params);
-  const typing = env.typingMessage;
-  if (!typing) return null;
-  const isGroup = typing.groupId != null;
+  // Forma principal do signal-cli (envelope.typingMessage); `content.` fica
+  // como fallback defensivo para envelopes que embrulham o conteúdo.
+  const typing = env.typingMessage ?? env.content?.typingMessage ?? null;
+  if (!typing || typeof typing !== "object") return null;
+  const groupId = typing.groupId ?? env.groupInfo?.groupId ?? null;
+  const isGroup = groupId != null;
   const rawExternalId =
-    typing.groupId ?? env.sourceNumber ?? env.sourceUuid ?? env.source ?? null;
+    groupId ?? env.sourceNumber ?? env.sourceUuid ?? env.source ?? null;
   if (!rawExternalId) return null;
   const externalId = isGroup ? rawExternalId : (aliases?.get(String(rawExternalId)) ?? rawExternalId);
-  return { externalId, typing: typing.action === "START_TYPING" };
+  const action = String(typing.action ?? "").toUpperCase();
+  return { externalId, typing: action === "START_TYPING" || action === "START" };
 }
 
 /**
