@@ -28,6 +28,7 @@ import {
   syncGroupsOf,
   typingOf,
 } from "./normalize.mjs";
+import { markersToSignalStyles } from "./format.mjs";
 import { createSignalCli } from "./rpc.mjs";
 import { createSetupManager } from "./setup.mjs";
 
@@ -1107,9 +1108,13 @@ const server = createBridgeServer({
         throw new BridgeError("anexos sem dados — os bytes perderam-se ao reiniciar; anexa outra vez", 400);
       }
 
+      // Marcadores do manifesto -> texto simples + textStyle (ver format.mjs);
+      // o texto guardado localmente mantém os marcadores para a app.
+      const styledSend = markersToSignalStyles(body.text ?? "");
       const result = await cli.sendMessage({
         ...(isGroup ? { groupId: externalId } : { recipient: [externalId] }),
-        message: body.text ?? "",
+        message: styledSend.text,
+        ...(styledSend.textStyles.length ? { textStyle: styledSend.textStyles } : {}),
         ...(dataUris.length ? { attachments: dataUris } : {}),
         // signal-cli exige quoteAuthor (identificador, não nome) + quoteMessage
         // sempre que quoteTimestamp está presente — sem eles rebenta com
@@ -1118,7 +1123,9 @@ const server = createBridgeServer({
           ? {
               quoteTimestamp: record.signalTs,
               quoteAuthor: record.authorNumber ?? record.authorId,
-              quoteMessage: record.messageText ?? body.replyTo?.text ?? "",
+              // O quoteMessage vai para o cliente Signal: texto simples, sem
+              // os marcadores do manifesto que a store local guarda.
+              quoteMessage: markersToSignalStyles(record.messageText ?? body.replyTo?.text ?? "").text,
             }
           : {}),
       });
@@ -1163,9 +1170,11 @@ const server = createBridgeServer({
       const { rec, msg } = ownOutgoingRecord(body);
       const isGroup = chats.get(rec.externalId)?.isGroup ?? groups.has(rec.externalId);
       // signal-cli: editar = `send` com editTimestamp = ts da mensagem original.
+      const styledEdit = markersToSignalStyles(text);
       await cli.editMessage({
         ...(isGroup ? { groupId: rec.externalId } : { recipient: [rec.externalId] }),
-        message: text,
+        message: styledEdit.text,
+        ...(styledEdit.textStyles.length ? { textStyle: styledEdit.textStyles } : {}),
         editTimestamp: rec.signalTs,
       });
       msg.text = text;

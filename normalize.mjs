@@ -5,6 +5,7 @@
 //   { subscription, result: { envelope } }    (manual, multi-conta)
 // opts: { names: Map<id,string>, groups: Map<id,string|{name}>, myNumber?, myName? }
 import { buildMessage, formatAttachmentMeta } from "./common/normalize.mjs";
+import { signalStylesToMarkers } from "./format.mjs";
 
 export const PROVIDER_ID = "com.strawberry.signal";
 export const PLATFORM_NAME = "Signal";
@@ -141,8 +142,14 @@ export function normalizeEnvelope(params, { names = new Map(), groups = new Map(
   // texto não-vazio, senão a primeira caption não-vazia dos anexos.
   const body = typeof content.message === "string" && content.message.trim() ? content.message : null;
   const caption = rawAttachments.find((a) => typeof a.caption === "string" && a.caption.trim())?.caption ?? null;
-  const text =
+  const rawText =
     body ?? caption ?? content.message ?? (typeof editRaw?.message === "string" ? editRaw.message : null);
+  // Estilos nativos do Signal (textStyles/bodyRanges em UTF-16): a bridge
+  // traduz para os marcadores do manifesto — ver format.mjs.
+  const text =
+    typeof rawText === "string"
+      ? signalStylesToMarkers(rawText, content.textStyles ?? content.bodyRanges ?? editRaw?.textStyles ?? editRaw?.bodyRanges)
+      : rawText;
   const reaction = content.reaction
     ? {
         emoji: content.reaction.emoji ?? "",

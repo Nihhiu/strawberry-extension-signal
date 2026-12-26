@@ -23,6 +23,16 @@
     "readReceipts",
     "groups"
   ],
+  "formatting": {
+    "rules": {
+      "bold": { "type": "wrap", "start": "**", "end": "**" },
+      "italic": { "type": "wrap", "start": "*", "end": "*" },
+      "strikethrough": { "type": "wrap", "start": "~~", "end": "~~" },
+      "code": { "type": "wrap", "start": "`", "end": "`" }
+    },
+    "escape": "\\",
+    "combinations": [["bold", "italic", "strikethrough", "code"]]
+  },
   "auth": {
     "type": "qr",
     "fields": []

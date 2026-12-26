@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+import { markersToSignalStyles, signalStylesToMarkers } from "./format.mjs";
 
 const PORT = 18792;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -296,6 +297,46 @@ writeFileSync(fixturePath, JSON.stringify({
           timestamp: 1790000023000, message: "grupo para editar (editado)",
           groupInfo: { groupId: "grp1" },
         },
+      },
+    },
+    {
+      // Formatação nativa (JsonDataMessage.textStyles, offsets UTF-16):
+      // BOLD+ITALIC sobrepostos em "negrito", ITALIC, MONOSPACE e STRIKETHROUGH.
+      source: "+351910000001", sourceNumber: "+351910000001", sourceName: "Ana Martins", timestamp: 1790000030000,
+      dataMessage: {
+        timestamp: 1790000030000, message: "negrito itálico mono riscado",
+        textStyles: [
+          { style: "BOLD", start: 0, length: 7 },
+          { style: "ITALIC", start: 0, length: 7 },
+          { style: "ITALIC", start: 8, length: 7 },
+          { style: "MONOSPACE", start: 16, length: 4 },
+          { style: "STRIKETHROUGH", start: 21, length: 7 },
+        ],
+      },
+    },
+    {
+      // Edição formatada: BOLD aplica-se; SPOILER não tem formato core e perde-se.
+      source: "+351910000001", sourceNumber: "+351910000001", sourceName: "Ana Martins", timestamp: 1790000031000,
+      editMessage: {
+        targetSentTimestamp: 1790000030000,
+        dataMessage: {
+          timestamp: 1790000031000, message: "editado aqui",
+          textStyles: [
+            { style: "BOLD", start: 0, length: 7 },
+            { style: "SPOILER", start: 8, length: 4 },
+          ],
+        },
+      },
+    },
+    {
+      // Mensagem formatada sem edição posterior: BOLD + MONOSPACE.
+      source: "+351910000001", sourceNumber: "+351910000001", sourceName: "Ana Martins", timestamp: 1790000032000,
+      dataMessage: {
+        timestamp: 1790000032000, message: "incógnita formatada",
+        textStyles: [
+          { style: "BOLD", start: 0, length: 9 },
+          { style: "MONOSPACE", start: 10, length: 9 },
+        ],
       },
     },
     {
@@ -810,6 +851,58 @@ try {
     `edição usa send com editTimestamp=ts original: ${logEdit.slice(-400)}`,
   );
 
+  // ---- Formatação de saída: marcadores -> texto simples + textStyle ----
+  const fmtText = "**🎉 festa** e *itálico* e `código` e ~~riscado~~ e ***ambos***";
+  const fmtRes = await fetch(`${BASE}/messages/send`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversationId: "+351910000001", text: fmtText }),
+  });
+  assert.equal(fmtRes.status, 200, `envio formatado devolve 200: ${await fmtRes.clone().text()}`);
+  const fmtSent = await fmtRes.json();
+  assert.equal(fmtSent.text, fmtText, "texto guardado localmente mantém os marcadores");
+  const logFmt = readFileSync(logPath, "utf8");
+  assert.ok(
+    logFmt.includes('"message":"🎉 festa e itálico e código e riscado e ambos"'),
+    `send Signal recebe texto simples sem marcadores: ${logFmt.slice(-600)}`,
+  );
+  // Offsets UTF-16 sobre o texto simples (🎉 = 2 code units, daí BOLD 0:8).
+  for (const style of ['"0:8:BOLD"', '"11:7:ITALIC"', '"21:6:MONOSPACE"', '"30:7:STRIKETHROUGH"', '"40:5:BOLD"', '"40:5:ITALIC"']) {
+    assert.ok(logFmt.includes(style), `textStyle inclui ${style}: ${logFmt.slice(-600)}`);
+  }
+  // Escape declarado: marcadores literais saem como texto simples e voltam escapados.
+  const escapedSend = markersToSignalStyles("\\*literal\\* e **negrito**");
+  assert.equal(escapedSend.text, "*literal* e negrito", "escape sai como marcador literal no envio");
+  assert.deepEqual(escapedSend.textStyles, ["12:7:BOLD"], "escape não altera offsets dos estilos");
+  assert.equal(
+    signalStylesToMarkers("a * b ~ c ` d", []),
+    "a \\* b \\~ c \\` d",
+    "marcadores literais recebidos ficam escapados para a app",
+  );
+  assert.equal(
+    signalStylesToMarkers("negrito e *literal*", ["0:7:BOLD"]),
+    "**negrito** e \\*literal\\*",
+    "texto formatado recebido escapa marcadores literais fora do estilo",
+  );
+
+  // Edição formatada: mesma tradução, texto local guarda os marcadores.
+  const fmtEditRes = await fetch(`${BASE}/messages/edit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversationId: "+351910000001", messageId: fmtSent.id, text: "**editado** aqui" }),
+  });
+  assert.equal(fmtEditRes.status, 200, `edição formatada devolve 200: ${await fmtEditRes.clone().text()}`);
+  const logFmtEdit = readFileSync(logPath, "utf8");
+  assert.ok(
+    logFmtEdit.includes('"message":"editado aqui"') && logFmtEdit.includes('"0:7:BOLD"'),
+    `edição usa send com texto simples + textStyle: ${logFmtEdit.slice(-400)}`,
+  );
+  const afterFmtEdit = await getJson(`/conversations/${encodeURIComponent("+351910000001")}/messages`);
+  assert.equal(
+    afterFmtEdit.find((m) => m.id === fmtSent.id)?.text, "**editado** aqui",
+    "texto editado local mantém os marcadores",
+  );
+
   const delRes = await fetch(`${BASE}/messages/delete`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1027,6 +1120,20 @@ try {
   const groupEdited = groupEditedList.find((m) => m.id.endsWith(":1790000022000"));
   assert.equal(groupEdited?.edited, true, "mensagem de grupo editada fica marcada edited");
   assert.equal(groupEditedList.filter((m) => m.id.endsWith(":1790000022000")).length, 1, "edição de grupo não cria mensagem nova");
+
+  // ---- Formatação de entrada: textStyles -> marcadores do manifesto ----
+  const fmtList = await waitFor(async () => {
+    const list = await getJson(`/conversations/${encodeURIComponent("+351910000001")}/messages`);
+    return list.some((m) => m.id.endsWith(":1790000032000")) ? list : null;
+  });
+  assert.equal(
+    fmtList.find((m) => m.id.endsWith(":1790000032000"))?.text, "**incógnita** `formatada`",
+    "textStyles BOLD+MONOSPACE viram marcadores do manifesto",
+  );
+  assert.equal(
+    fmtList.find((m) => m.id.endsWith(":1790000030000"))?.text, "**editado** aqui",
+    "edição formatada: BOLD vira marcador, SPOILER (sem formato core) perde-se",
+  );
 
   // ---- Watchdog: o signal-cli falso morre a meio da sessão ----
   // Antes disto a bridge servia a store velha para sempre (só desligar/ligar
