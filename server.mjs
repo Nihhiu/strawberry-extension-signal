@@ -1023,7 +1023,8 @@ const server = createBridgeServer({
             title: c.title,
             kind: c.isGroup ? "group" : "dm",
             unread: c.unread,
-            ts: c.ts || Date.now(),
+            // Sem atividade conhecida → 0 (antiga), nunca «agora».
+            ts: c.ts || 0,
             preview,
             avatarUrl: c.avatarUrl ?? avatarUrls.get(externalId),
             encryptionNote: "E2EE Signal",
@@ -1108,7 +1109,7 @@ const server = createBridgeServer({
         sentAttachments.push({
           name,
           meta: a.meta ?? `${mimeType.split("/").pop()?.toUpperCase() ?? "FILE"} · ${Math.max(1, Math.round(buffer.length / 1024))} KB`,
-          kind: ["image", "audio", "voice", "file"].includes(a.kind)
+          kind: ["image", "audio", "voice", "video", "file"].includes(a.kind)
             ? a.kind
             : mimeType.startsWith("image/")
               ? "image"

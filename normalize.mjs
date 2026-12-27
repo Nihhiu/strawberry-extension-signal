@@ -132,7 +132,9 @@ export function normalizeEnvelope(params, { names = new Map(), groups = new Map(
         ? { kind: "image" }
         : mimeType?.startsWith("audio/")
           ? { kind: "audio" }
-          : { kind: "file" }),
+          : mimeType?.startsWith("video/")
+            ? { kind: "video" }
+            : { kind: "file" }),
       ...(mimeType ? { mimeType } : {}),
       ...(sizeBytes != null ? { sizeBytes: Number(sizeBytes) } : {}),
       ...(a.width != null ? { width: Number(a.width) } : {}),
