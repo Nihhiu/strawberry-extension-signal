@@ -33,6 +33,30 @@ const REQUEST_TIMEOUT_MS =
     : 30_000;
 const FINISH_LINK_TIMEOUT_MS = 10 * 60_000;
 
+// Flags de memória para a JVM do signal-cli. O modo jsonRpc fica ocioso a
+// maior parte do tempo, e os defaults do JDK (ParallelGC, heap até 25% da RAM,
+// devolução lenta ao SO) deixam o processo nos ~150-200 MB. SerialGC (sem
+// threads de GC), heap limitado, metaspace/code cache limitados e C1-only
+// (sem compilador C2 nem as suas threads) baixam o piso e o pico.
+// SIGNAL_JAVA_OPTS (separado por espaços) substitui por completo os defaults.
+export const DEFAULT_JAVA_OPTS = [
+  "-Xms16m",
+  "-Xmx128m",
+  "-XX:+UseSerialGC",
+  "-XX:MaxHeapFreeRatio=30",
+  "-XX:MinHeapFreeRatio=10",
+  "-XX:MaxMetaspaceSize=96m",
+  "-XX:ReservedCodeCacheSize=32m",
+  "-XX:TieredStopAtLevel=1",
+  "-Djava.awt.headless=true",
+];
+
+export function javaOpts() {
+  const raw = process.env.SIGNAL_JAVA_OPTS;
+  if (raw == null) return [...DEFAULT_JAVA_OPTS];
+  return raw.trim() ? raw.trim().split(/\s+/) : [];
+}
+
 function byVersionDesc(a, b) {
   const pa = a.match(/\d+/g)?.map(Number) ?? [];
   const pb = b.match(/\d+/g)?.map(Number) ?? [];
@@ -215,13 +239,20 @@ function commandAndArgs(args) {
   const bin = resolvedBin.bin ?? "signal-cli";
   if (bin.endsWith(".mjs")) return { cmd: process.execPath, args: [bin, ...args], shell: false };
   if (bin.endsWith(".jar"))
-    return { cmd: javaExecutable(), args: ["-jar", bin, ...args], shell: false };
+    return { cmd: javaExecutable(), args: [...javaOpts(), "-jar", bin, ...args], shell: false };
   const lib = javaLauncherLib(bin);
   if (lib) {
     const sep = IS_WIN ? "\\" : "/";
     return {
       cmd: javaExecutable(),
-      args: ["--enable-native-access=ALL-UNNAMED", "-cp", `${lib}${sep}*`, "org.asamk.signal.Main", ...args],
+      args: [
+        ...javaOpts(),
+        "--enable-native-access=ALL-UNNAMED",
+        "-cp",
+        `${lib}${sep}*`,
+        "org.asamk.signal.Main",
+        ...args,
+      ],
       shell: false,
     };
   }
@@ -303,12 +334,16 @@ export function createSignalCli({ onNotify, onExit } = {}) {
     const { cmd, args, shell } = commandAndArgs(["jsonRpc"]);
     let exitNotified = false;
     const notifyExit = (info) => {
-      if (exitNotified || intentionalStop || !onExit) return;
+      if (exitNotified || intentionalStop || proc.intentional || !onExit) return;
       exitNotified = true;
       try { onExit(info); } catch { /* o watchdog trata disto */ }
     };
     const proc = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"], shell });
     child = proc;
+    // Marca no próprio processo (não na flag global `intentionalStop`) para o
+    // exit de um processo suspenso não disparar onExit mesmo que um pedido
+    // novo já tenha relançado outro entretanto.
+    proc.intentional = false;
     let procBuffer = "";
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (chunk) => {
@@ -381,10 +416,25 @@ export function createSignalCli({ onNotify, onExit } = {}) {
     return account || null;
   }
 
+  /** Pára o processo sem o marcar como paragem definitiva da bridge: o
+   *  próximo pedido relança-o (ensureProc). Usado quando não há contas. */
+  function suspend() {
+    const proc = child;
+    if (!proc) return false;
+    proc.intentional = true;
+    child = null;
+    killProc(proc);
+    return true;
+  }
+
   async function listAccounts() {
     const result = await request("listAccounts", {});
     const list = Array.isArray(result) ? result : [];
-    return list.filter((a) => a && typeof a === "object");
+    const accounts = list.filter((a) => a && typeof a === "object");
+    // Sem contas ligadas não há push para receber: manter a JVM residente era
+    // só ~150 MB parados. Suspende já; startLink/pedidos seguintes relançam.
+    if (accounts.length === 0) suspend();
+    return accounts;
   }
 
   /** Escolhe a conta (SIGNAL_ACCOUNT se definido, senão a primeira). null = nenhuma ligada. */
@@ -570,6 +620,7 @@ export function createSignalCli({ onNotify, onExit } = {}) {
       throw lastErr ?? new Error("getAvatar RPC indisponível");
     },
     request,
+    suspend,
     stop() {
       intentionalStop = true;
       account = "";
@@ -577,7 +628,10 @@ export function createSignalCli({ onNotify, onExit } = {}) {
       lastError = "";
       rejectAll(new Error("signal-cli terminado pela bridge"));
       const proc = child;
-      if (proc) killProc(proc);
+      if (proc) {
+        proc.intentional = true;
+        killProc(proc);
+      }
     },
   };
 }

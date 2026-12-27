@@ -41,7 +41,13 @@ npm run bundle   # esbuild bundle -> build/server.mjs (self-contained ESM)
 
 Environment overrides: `PORT` (default `8792`), `SIGNAL_CLI_BIN`,
 `JAVA_HOME`, `SIGNAL_ACCOUNT`, `SIGNAL_SESSION_DIR`, `STRAWBERRY_TOOLS_DIR`,
-and `STRAWBERRY_TRANSPORT=stdio` for NDJSON over stdin/stdout.
+`SIGNAL_JAVA_OPTS` (space-separated JVM flags; replaces the defaults, which
+cap the heap at 128 MB and use SerialGC to keep the idle RSS low), and
+`STRAWBERRY_TRANSPORT=stdio` for NDJSON over stdin/stdout.
+
+With no linked account the `signal-cli` JVM is suspended right after the
+account probe (it is only restarted for QR linking), so an unused extension
+does not keep ~150 MB of Java alive.
 
 ## Release and versioning
 
@@ -104,8 +110,14 @@ npm run bundle   # bundle esbuild -> build/server.mjs (ESM autossuficiente)
 ```
 
 Variáveis de ambiente: `PORT` (por omissão `8792`), `SIGNAL_CLI_BIN`,
-`JAVA_HOME`, `SIGNAL_ACCOUNT`, `SIGNAL_SESSION_DIR`, `STRAWBERRY_TOOLS_DIR` e
-`STRAWBERRY_TRANSPORT=stdio` para NDJSON sobre stdin/stdout.
+`JAVA_HOME`, `SIGNAL_ACCOUNT`, `SIGNAL_SESSION_DIR`, `STRAWBERRY_TOOLS_DIR`,
+`SIGNAL_JAVA_OPTS` (flags da JVM separadas por espaços; substituem os defaults,
+que limitam o heap a 128 MB e usam SerialGC para manter o RSS baixo em ocioso)
+e `STRAWBERRY_TRANSPORT=stdio` para NDJSON sobre stdin/stdout.
+
+Sem conta ligada, a JVM do `signal-cli` é suspensa logo após a sonda de contas
+(só é relançada para ligar por QR), pelo que uma extensão sem uso não mantém
+~150 MB de Java vivos.
 
 ## Release e versionamento
 

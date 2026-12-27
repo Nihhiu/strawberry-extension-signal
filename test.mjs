@@ -23,6 +23,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { markersToSignalStyles, signalStylesToMarkers } from "./format.mjs";
+import { DEFAULT_JAVA_OPTS, javaOpts } from "./rpc.mjs";
 
 const PORT = 18792;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -134,7 +135,7 @@ writeFileSync(fixturePath, JSON.stringify({
     { number: "+351910000001", uuid: "uuid-ana", name: "Ana Martins" },
     { number: "+351910000002", uuid: "uuid-bruno", name: "Bruno Profile" },
   ],
-  groups: [{ id: "grp1", name: "Equipa Signal", members: [] }],
+  groups: [{ id: "grp1", name: "Equipa Signal", members: ["+351910000001", "+351910000002"] }],
   events: [
     {
       source: "+351910000001", sourceNumber: "+351910000001", sourceName: "Ana Martins", timestamp: 1790000001000,
@@ -638,6 +639,19 @@ writeFileSync(join(sessionDir, "bridge-store.json"), JSON.stringify({
 }));
 
 try {
+  // ---- Flags de memória da JVM (SIGNAL_JAVA_OPTS override) ----
+  const prevJavaOpts = process.env.SIGNAL_JAVA_OPTS;
+  delete process.env.SIGNAL_JAVA_OPTS;
+  assert.ok(DEFAULT_JAVA_OPTS.includes("-XX:+UseSerialGC"), "JVM usa SerialGC para baixar o RSS");
+  assert.ok(DEFAULT_JAVA_OPTS.some((o) => /^-Xmx\d+m$/.test(o)), "heap máximo limitado");
+  assert.deepEqual(javaOpts(), DEFAULT_JAVA_OPTS, "sem override usa os defaults");
+  process.env.SIGNAL_JAVA_OPTS = "-Xmx64m  -XX:+UseSerialGC";
+  assert.deepEqual(javaOpts(), ["-Xmx64m", "-XX:+UseSerialGC"], "override separado por espaços");
+  process.env.SIGNAL_JAVA_OPTS = "";
+  assert.deepEqual(javaOpts(), [], "override vazio desliga as flags");
+  if (prevJavaOpts == null) delete process.env.SIGNAL_JAVA_OPTS;
+  else process.env.SIGNAL_JAVA_OPTS = prevJavaOpts;
+
   // ---- Instância 1: conta já ligada no signal-cli ----
   writeState({ linked: true });
   startServer();
@@ -1168,6 +1182,13 @@ try {
   assert.equal(afterRevive.state, "logged_in", "após relançamento, volta a logged_in sem restart da bridge");
   const convsAfter = await getJson("/conversations");
   assert.ok(convsAfter.some((c) => c.title === "Ana Martins"), "conversas continuam a ser servidas após a queda");
+  const signalGroup = convsAfter.find((c) => c.externalId === "grp1");
+  assert.ok(signalGroup, "grupo Signal listado");
+  assert.deepEqual(
+    (signalGroup.members ?? []).map((m) => m.name).sort(),
+    ["Ana Martins", "Bruno Profile"],
+    "grupo Signal expõe membros (Conversation.members) resolvidos por contactos",
+  );
   // Typing de entrada: no respawn os eventos da fixture re-emitem já com os
   // aliases conhecidos — o DM só-uuid tem de chegar canonicalizado ao número.
   await waitFor(
@@ -1179,8 +1200,9 @@ try {
     `typing DM (incl. só-uuid canonicalizado) chega por SSE: ${sseText.slice(-600)}`,
   );
   assert.ok(
-    sseText.includes('"conversationId":"com.strawberry.signal:grp1","typing":true'),
-    `typing em grupo chega por SSE: ${sseText.slice(-600)}`,
+    sseText.includes('"conversationId":"com.strawberry.signal:grp1","typing":true') &&
+      sseText.includes('"authorId":"+351910000001","authorName":"Ana Martins"'),
+    `typing em grupo chega por SSE com autor: ${sseText.slice(-600)}`,
   );
   assert.ok(
     sseText.includes('"conversationId":"com.strawberry.signal:+351910000001","typing":false'),
@@ -1201,9 +1223,19 @@ try {
 
   const loggedOut = await getJson("/auth/status");
   assert.equal(loggedOut.state, "logged_out", `sem conta devolve logged_out limpo: ${JSON.stringify(loggedOut)}`);
+  const pidsAtStatus = spawnPids().length;
+  assert.ok(pidsAtStatus >= 1, "sonda de auth/status arrancou o signal-cli uma vez");
+
+  // Sem conta o processo é suspenso logo após listAccounts, e /auth/status
+  // repetido não volta a arrancar a JVM (antes ficava vivo e/ou relançava).
+  const loggedOut2 = await getJson("/auth/status");
+  assert.equal(loggedOut2.state, "logged_out");
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(spawnPids().length, pidsAtStatus, "/auth/status repetido sem conta não relança a JVM");
 
   const qr1 = (await getJson("/auth/qr")).qr;
   assert.ok(typeof qr1 === "string" && qr1.startsWith("sgnl://linkdevice?"), `QR é o URI de aprovisionamento: ${qr1}`);
+  assert.equal(spawnPids().length, pidsAtStatus + 1, "pedir QR relança o signal-cli suspenso");
   const qr2 = (await getJson("/auth/qr")).qr;
   assert.equal(qr2, qr1, "segundo pedido de QR devolve o MESMO URI enquanto finishLink espera");
 

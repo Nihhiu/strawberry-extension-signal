@@ -56,6 +56,9 @@ let syncRequestedAt = 0;
 // detetada (onExit do rpc) ou no próximo pedido (ensureLoggedIn) e o
 // processo é relançado com backoff; ao religar, a fila descarrega sozinha.
 let cliStopping = false; // paragem intencional (logout/shutdown): não relançar
+// Sem conta ligada não voltamos a sondar o signal-cli (nem a arrancar a JVM)
+// em cada /auth/status: a sonda inicial fica em cache até um novo QR/logout.
+let noAccountProbed = false;
 let reconnectTimer = null;
 let reconnectPromise = null;
 const RECONNECT_BASE_MS = Number(process.env.SIGNAL_RECONNECT_BASE_MS ?? 2000) || 2000;
@@ -64,7 +67,7 @@ let reconnectDelay = RECONNECT_BASE_MS;
 const contacts = new Map(); // canonical id (number??uuid??aci) -> nome
 const contactAliases = new Map(); // qualquer id do contacto -> id canónico (número<->uuid)
 const avatarTried = new Set(); // externalIds já tentados (evita RPC de avatar repetido)
-const groups = new Map(); // groupId -> nome (string)
+const groups = new Map(); // groupId -> { name, members: string[] } (membros = ids signal)
 const chats = new Map(); // externalId -> {title,isGroup,unread,ts,preview}
 const messagesByConv = new Map(); // externalId -> Message[]
 const records = new Map(); // message.id -> {externalId, signalTs, authorId, authorNumber, authorName}
@@ -108,7 +111,17 @@ function loadStore() {
     const store = JSON.parse(readFileSync(STORE_PATH, "utf8"));
     for (const [k, v] of Object.entries(store.contacts ?? {})) contacts.set(k, String(v));
     for (const [k, v] of Object.entries(store.contactAliases ?? {})) contactAliases.set(k, String(v));
-    for (const [k, v] of Object.entries(store.groups ?? {})) groups.set(k, typeof v === "string" ? v : (v?.name ?? "Grupo Signal"));
+    for (const [k, v] of Object.entries(store.groups ?? {})) {
+      groups.set(
+        k,
+        typeof v === "string"
+          ? { name: v, members: [] }
+          : {
+              name: v?.name ?? "Grupo Signal",
+              members: Array.isArray(v?.members) ? v.members.map(String) : [],
+            },
+      );
+    }
     for (const [k, v] of Object.entries(store.chats ?? {})) chats.set(k, v);
     for (const [k, v] of Object.entries(store.messagesByConv ?? {})) {
       if (Array.isArray(v)) messagesByConv.set(k, v);
@@ -227,6 +240,56 @@ function rememberContact(c) {
   const chat = chats.get(canonical);
   if (chat) chat.title = contacts.get(canonical);
   return canonical;
+}
+
+/** Guarda nome + membros de um grupo (sync/listGroups); membros parciais de
+ *  um update sem `members` preservam os já conhecidos. */
+function rememberGroup(g) {
+  const id = g?.id ?? g?.groupId;
+  if (!id) return null;
+  const prev = groups.get(id);
+  const prevName = typeof prev === "string" ? prev : prev?.name;
+  const prevMembers = typeof prev === "object" && Array.isArray(prev?.members) ? prev.members : [];
+  const rawMembers = Array.isArray(g?.members)
+    ? g.members
+    : Array.isArray(g?.participants)
+      ? g.participants
+      : null;
+  const members = rawMembers
+    ? rawMembers
+        .map((m) =>
+          typeof m === "string" ? m : (m?.number ?? m?.uuid ?? m?.aci ?? m?.id ?? ""),
+        )
+        .filter(Boolean)
+        .map(String)
+    : prevMembers;
+  groups.set(id, {
+    name: g?.name ?? g?.title ?? prevName ?? "Grupo Signal",
+    members,
+  });
+  return id;
+}
+
+/** Membros do grupo no formato Conversation.members (id canónico + nome). */
+function groupMembersOf(groupId) {
+  const meta = groups.get(groupId);
+  const raw = typeof meta === "object" && Array.isArray(meta?.members) ? meta.members : [];
+  const myIds = new Set(
+    [cli.account, cli.accountInfo?.aci, cli.accountInfo?.uuid, cli.accountInfo?.number].filter(Boolean),
+  );
+  const out = [];
+  const seen = new Set();
+  for (const rawId of raw) {
+    const id = contactAliases.get(String(rawId)) ?? String(rawId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const isSelf = myIds.has(String(rawId)) || myIds.has(id);
+    const name = isSelf
+      ? (ownDisplayName() ?? "Eu")
+      : (contacts.get(id) ?? contacts.get(String(rawId)) ?? id);
+    out.push({ id, name, ...(isSelf ? { isSelf: true } : {}) });
+  }
+  return out;
 }
 
 function quoteNameOpts() {
@@ -406,15 +469,21 @@ const cli = createSignalCli({
       const id = g?.id ?? g?.groupId;
       if (id) {
         const isNewGroup = !groups.has(id);
-        groups.set(id, g.name ?? g.title ?? "Grupo Signal");
+        rememberGroup(g);
         if (isNewGroup) broadcast("conversation.updated", { conversationId: `${PROVIDER_ID}:${id}` });
       }
     }
-    const typing = typingOf(params, contactAliases);
+    const typing = typingOf(params, contactAliases, contacts);
     if (typing) {
+      // Nome resolvido também para ids próprios/aliases (ex.: número->UUID).
+      const authorName = typing.authorId
+        ? displayNameOf(typing.authorId, quoteNameOpts())
+        : typing.authorName;
       broadcast("typing", {
         conversationId: `${PROVIDER_ID}:${typing.externalId}`,
         typing: typing.typing,
+        ...(typing.authorId ? { authorId: typing.authorId } : {}),
+        ...(authorName ? { authorName } : {}),
       });
       return;
     }
@@ -639,8 +708,7 @@ async function fetchListsOnce() {
   const grp = (await cli.listGroups()) ?? [];
   const groupList = Array.isArray(grp) ? grp : (grp.groups ?? []);
   for (const g of groupList) {
-    const id = g?.id ?? g?.groupId;
-    if (id) groups.set(id, g.name ?? g.title ?? "Grupo Signal");
+    rememberGroup(g);
   }
   await Promise.all(
     groupList.map(async (g) => {
@@ -724,6 +792,7 @@ async function verifyAfterLink() {
   await cli.resolveAccount();
   await fetchContactsGroups({ syncIfEmpty: true });
   cliStopping = false;
+  noAccountProbed = false;
   cancelSignalReconnect();
   setAuth("logged_in", "conta ligada via signal-cli");
   broadcastLogin();
@@ -755,16 +824,24 @@ async function ensureLoggedIn() {
   }
   // Durante o aprovisionamento por QR não sondamos o RPC: o estado é waiting_qr.
   if (finishLinkPromise || linkStarting) return auth;
+  // Já sondámos e não há conta ligada: não voltar a arrancar a JVM (~150 MB)
+  // a cada /auth/status. Um novo pedido de QR limpa a flag (startQrLink).
+  if (noAccountProbed) {
+    setAuth("logged_out", "conta Signal não ligada — faz login com QR");
+    return auth;
+  }
   if (loginAttempt) return loginAttempt;
   loginAttempt = (async () => {
     try {
       const acc = await cli.resolveAccount();
       if (!acc) {
+        noAccountProbed = true;
         setAuth("logged_out", "conta Signal não ligada — faz login com QR");
         return auth;
       }
       await fetchContactsGroups({ syncIfEmpty: true });
       cliStopping = false;
+      noAccountProbed = false;
       cancelSignalReconnect();
       setAuth("logged_in", "conta ligada via signal-cli");
       broadcastLogin();
@@ -788,6 +865,7 @@ async function startQrLink() {
   if (linkUri && finishLinkPromise) return linkUri; // mesmo QR enquanto se espera
   if (linkStarting) return linkStarting;
 
+  noAccountProbed = false;
   const gen = ++linkGeneration;
   setAuth("verifying", "a gerar o QR do Signal…");
   broadcastLogin();
@@ -995,8 +1073,12 @@ const server = createBridgeServer({
         }
       }
       let changed = false;
-      for (const [id, name] of groups) {
-        if (!chats.has(id)) { rememberChat(id, name, true, 0, ""); changed = true; }
+      for (const [id, meta] of groups) {
+        if (!chats.has(id)) {
+          const name = typeof meta === "string" ? meta : (meta?.name ?? "Grupo Signal");
+          rememberChat(id, name, true, 0, "");
+          changed = true;
+        }
       }
       for (const [number, name] of contacts) {
         if (!chats.has(number)) { rememberChat(number, name, false, 0, "", { avatarUrl: avatarUrls.get(number) }); changed = true; }
@@ -1015,20 +1097,24 @@ const server = createBridgeServer({
             if (text && text !== "[mensagem apagada]") { preview = text; break; }
             if (m.attachments?.length) { preview = `📎 ${m.attachments[0].name}`; break; }
           }
-          return buildConversation({
-            providerId: PROVIDER_ID,
-            externalId,
-            platformId: "signal",
-            platformName: PLATFORM_NAME,
-            title: c.title,
-            kind: c.isGroup ? "group" : "dm",
-            unread: c.unread,
-            // Sem atividade conhecida → 0 (antiga), nunca «agora».
-            ts: c.ts || 0,
-            preview,
-            avatarUrl: c.avatarUrl ?? avatarUrls.get(externalId),
-            encryptionNote: "E2EE Signal",
-          });
+          const members = c.isGroup ? groupMembersOf(externalId) : [];
+          return {
+            ...buildConversation({
+              providerId: PROVIDER_ID,
+              externalId,
+              platformId: "signal",
+              platformName: PLATFORM_NAME,
+              title: c.title,
+              kind: c.isGroup ? "group" : "dm",
+              unread: c.unread,
+              // Sem atividade conhecida → 0 (antiga), nunca «agora».
+              ts: c.ts || 0,
+              preview,
+              avatarUrl: c.avatarUrl ?? avatarUrls.get(externalId),
+              encryptionNote: "E2EE Signal",
+            }),
+            ...(c.isGroup && members.length ? { members } : {}),
+          };
         })
         .sort((a, b) => b.sortKey - a.sortKey);
     },

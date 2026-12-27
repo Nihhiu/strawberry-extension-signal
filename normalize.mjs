@@ -223,7 +223,7 @@ export function normalizeEnvelope(params, { names = new Map(), groups = new Map(
  * sem isto, um typing só-UUID gerava `signal:<uuid>` e nunca fazia match com
  * a conversa aberta (`signal:<número>`) — o indicador não aparecia.
  */
-export function typingOf(params, aliases = null) {
+export function typingOf(params, aliases = null, names = null) {
   const env = envelopeOf(params);
   // Forma principal do signal-cli (envelope.typingMessage); `content.` fica
   // como fallback defensivo para envelopes que embrulham o conteúdo.
@@ -231,12 +231,24 @@ export function typingOf(params, aliases = null) {
   if (!typing || typeof typing !== "object") return null;
   const groupId = typing.groupId ?? env.groupInfo?.groupId ?? null;
   const isGroup = groupId != null;
-  const rawExternalId =
-    groupId ?? env.sourceNumber ?? env.sourceUuid ?? env.source ?? null;
+  const rawSender = env.sourceNumber ?? env.sourceUuid ?? env.source ?? null;
+  const rawExternalId = groupId ?? rawSender;
   if (!rawExternalId) return null;
   const externalId = isGroup ? rawExternalId : (aliases?.get(String(rawExternalId)) ?? rawExternalId);
+  // Quem está a escrever: em grupos o externalId é o grupo, por isso o autor
+  // vem sempre do envelope (`source*`), canonicalizado por aliases e com o
+  // nome dos contactos (ou `sourceName` do envelope) para a UI mostrar.
+  const rawAuthor = rawSender ?? rawExternalId;
+  const authorId = aliases?.get(String(rawAuthor)) ?? rawAuthor;
+  const authorName =
+    names?.get(String(authorId)) ?? names?.get(String(rawAuthor)) ?? env.sourceName ?? null;
   const action = String(typing.action ?? "").toUpperCase();
-  return { externalId, typing: action === "START_TYPING" || action === "START" };
+  return {
+    externalId,
+    typing: action === "START_TYPING" || action === "START",
+    ...(authorId != null ? { authorId: String(authorId) } : {}),
+    ...(authorName != null ? { authorName: String(authorName) } : {}),
+  };
 }
 
 /**
