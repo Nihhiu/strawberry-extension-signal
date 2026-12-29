@@ -13,29 +13,25 @@ automated tests use a fake RPC, without a real account.
 
 ## Requirements
 
-- **From 0.4.0: nothing at runtime** — the package ships a standalone Rust
-  binary (`server`/`server.exe`). The items below apply only to the legacy
-  Node bridge (`server.mjs`, kept for rollback) and local Node tooling.
-- **signal-cli ≥ 0.14** and **Java 25**. You usually do not need to install
-  these yourself: on **Connect**, Strawberry checks the machine and offers a
-  permission card. Only after you accept does it download pinned, SHA-256
-  verified archives into `~/.strawberry-tools/` (no `PATH` changes, no admin
-  rights). You can also install signal-cli and Java 25 manually and point
-  `SIGNAL_CLI_BIN` / `JAVA_HOME` at them.
+- **From 0.4.0: nothing to install.** The package ships a standalone Rust
+  binary (`server`/`server.exe`). You do **not** need Node, Java or signal-cli.
+- **Legacy Node bridge (rollback only, not shipped since 0.4.0):** if you
+  deliberately run `server.mjs` from the source tree, it needs signal-cli ≥ 0.14
+  and Java 25, downloaded by the old setup flow or pointed to by
+  `SIGNAL_CLI_BIN` / `JAVA_HOME`.
 
 ## Install
 
 Install the Signal extension from the **Strawberry catalog** (Extensions →
-Signal → Install/Connect), or point Strawberry at the release archive from this
-repository. In the app, open **Extensions → Signal → Connect**, accept the
-dependency setup if prompted, then scan the QR code in Signal under
-**Settings → Linked devices → +**.
+Signal → Install/Connect); the app downloads the right package for your
+platform. In the app, open **Extensions → Signal → Connect** and scan the QR
+code in Signal under **Settings → Linked devices → +**.
 
 Received message history is stored locally in the bridge session store.
 **Disconnecting in the app does not unlink the device**: to end the link, remove
 "Strawberry" under **Settings → Linked devices** on your phone.
 
-## Local development
+## Legacy Node bridge (rollback only)
 
 ```bash
 npm install
@@ -133,29 +129,25 @@ telemóvel; os testes automáticos usam um RPC falso, sem conta real.
 
 ## Requisitos
 
-- **Desde a 0.4.0: nada em runtime** — o pacote traz um binário Rust standalone
-  (`server`/`server.exe`). Os itens abaixo aplicam-se apenas à bridge Node
-  legada (`server.mjs`, mantida para rollback) e a ferramentas Node locais.
-- **signal-cli ≥ 0.14** e **Java 25**. Normalmente não precisas de os instalar
-  à mão: ao clicar em **Connect**, a Strawberry sonda a máquina e mostra um
-  cartão de permissão. Só depois de aceitares descarrega arquivos oficiais com
-  versão e SHA-256 fixos para `~/.strawberry-tools/` (sem alterar o `PATH` e
-  sem privilégios de administrador). Também podes instalar manualmente e usar
+- **Desde a 0.4.0: nada para instalar.** O pacote traz um binário Rust standalone
+  (`server`/`server.exe`). **Não** precisas de Node, Java nem signal-cli.
+- **Bridge Node legada (apenas rollback, não distribuída desde a 0.4.0):** se
+  executares `server.mjs` a partir do código-fonte, precisa de signal-cli ≥ 0.14
+  e Java 25, descarregados pelo setup antigo ou indicados por
   `SIGNAL_CLI_BIN` / `JAVA_HOME`.
 
 ## Instalação
 
 Instala a extensão Signal a partir do **catálogo da Strawberry** (Extensions →
-Signal → Install/Connect), ou aponta a Strawberry para o arquivo de release
-deste repositório. Na app: **Extensions → Signal → Connect**, aceita o setup de
-dependências se for pedido, e lê o código QR no Signal em
-**Definições → Dispositivos ligados → +**.
+Signal → Install/Connect); a app descarrega o pacote certo para a tua
+plataforma. Na app: **Extensions → Signal → Connect** e lê o código QR no
+Signal em **Definições → Dispositivos ligados → +**.
 
 O histórico recebido fica guardado localmente na sessão da bridge.
 **Desligar na app não desvincula o dispositivo**: para terminar a ligação,
 remove "Strawberry" em **Definições → Dispositivos ligados** no telemóvel.
 
-## Desenvolvimento local
+## Bridge Node legada (apenas rollback)
 
 ```bash
 npm install
