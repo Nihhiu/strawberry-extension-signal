@@ -1,0 +1,59 @@
+[package]
+name = "strawberry-signal-sidecar"
+version = "0.1.0"
+edition = "2021"
+description = "Rust Signal sidecar for Strawberry (bridge/1.7, stdio NDJSON + HTTP/SSE). Presage integration is Wave 3."
+license = "AGPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "server"
+path = "src/main.rs"
+
+[features]
+# Wave 3 presage integration (spike verdict: GO with plain-sqlite presage
+# given protoc on PATH at build time). The default build still compiles
+# and tests without protoc/clang/cmake; `--features presage` needs protoc.
+presage = [
+    "dep:presage",
+    "dep:presage-store-sqlite",
+    "dep:sqlx",
+    "dep:futures",
+    "dep:url",
+]
+
+[dependencies]
+presage = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331", optional = true }
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331", default-features = false, optional = true }
+# Consumer-side sqlx sqlite driver enablement (feature unification):
+# presage-store-sqlite with default-features=false exposes no plain-sqlite
+# feature; its bundled-sqlcipher feature normally enables sqlx/sqlite.
+# This is exactly the spike §1/§4 configuration (plain sqlite, no OpenSSL).
+sqlx = { version = "0.9.0", features = ["sqlite", "runtime-tokio"], optional = true }
+# futures: presage's link_secondary_device takes a futures oneshot sender
+# and receive_messages returns a futures Stream (StreamExt::next).
+futures = { version = "0.3", optional = true }
+# url: only to name the provisioning Url type of that oneshot channel
+# (same major version presage itself uses).
+url = { version = "2.5", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+axum = "0.7"
+# futures-core is only for the axum SSE Stream bound (it is already a
+# transitive dependency of axum); no combinators are used.
+futures-core = "0.3"
+chrono = "0.4"
+base64 = "0.22"
+sha1 = "0.10"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = 3
+
+# Copied from the presage workspace root (spike §2): unoptimized ML-KEM can
+# stack-overflow when decrypting PQXDH prekey messages in dev builds.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3

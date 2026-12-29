@@ -52,11 +52,17 @@ jobs:
           (cd staging && zip -r -X "../release/signal-${VERSION}.zip" manifest.json server.mjs LICENSE)
           unzip -l "release/signal-${VERSION}.zip"
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # O workflow rust-sidecar.yml também publica neste tag; se já criou
+          # o release, anexa o pacote legado em vez de falhar.
           VERSION=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('manifest.json','utf8')).version)")
-          gh release create "${GITHUB_REF_NAME}" "release/signal-${VERSION}.zip" \
-            --title "Signal ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "release/signal-${VERSION}.zip" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "release/signal-${VERSION}.zip" \
+              --title "Signal ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

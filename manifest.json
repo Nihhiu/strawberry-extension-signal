@@ -1,15 +1,15 @@
 {
   "id": "com.strawberry.signal",
   "name": "Signal",
-  "version": "0.3.0",
-  "description": "Signal chats extension. In Signal, go to Associated Devices (Linked Devices) and scan the QR code shown in Strawberry. Needs signal-cli 0.14+ and Java 25 on your computer — Strawberry can download both into ~/.strawberry-tools after asking for permission.",
+  "version": "0.4.0",
+  "description": "Signal chats extension. In Signal, go to Associated Devices (Linked Devices) and scan the QR code shown in Strawberry. Runs as a single Rust sidecar binary — no Node, Java or signal-cli downloads. Upgrading from 0.3.x requires linking again as a new 'Strawberry' device; your locally stored history is kept.",
   "platform": {
     "name": "Signal",
     "color": "#3A76F0",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNTAwIiBoZWlnaHQ9IjI1MDAiIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiPjxwYXRoIGZpbGw9IiMzYTc2ZjAiIGQ9Ik0wIDB2MTAyNGgxMDI0VjBIMHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNNDI3LjUgMTcwLjNsNy45IDMyYTMxOS42IDMxOS42IDAgMCAwLTg4LjQgMzYuNmwtMTYuOS0yOC4zYTM0Ny42IDM0Ny42IDAgMCAxIDk3LjQtNDAuM3ptMTY5IDBsLTcuOSAzMmEzMTkuNiAzMTkuNiAwIDAgMSA4OC40IDM2LjZsMTcuMS0yOC4zYTM1MC4xIDM1MC4xIDAgMCAwLTk3LjYtNDAuM3pNMjEwLjYgMzMwYTM0OS41IDM0OS41IDAgMCAwLTQwLjMgOTcuNWwzMiA3LjlhMzE5LjYgMzE5LjYgMCAwIDEgMzYuNi04OC40ek0xOTMgNTEyYTMxOC41IDMxOC41IDAgMCAxIDMuNi00Ny44bC0zMi42LTVhMzUyIDM1MiAwIDAgMCAwIDEwNS41bDMyLjYtNC45QTMxOS41IDMxOS41IDAgMCAxIDE5MyA1MTJ6bTUwMC45IDMwMS4zTDY3NyA3ODUuMWEzMTcuOCAzMTcuOCAwIDAgMS04OC4zIDM2LjZsNy45IDMyYTM1MC4zIDM1MC4zIDAgMCAwIDk3LjMtNDAuNHpNODMxIDUxMmEzMTkuNSAzMTkuNSAwIDAgMS0zLjYgNDcuOGwzMi42IDQuOWEzNTIgMzUyIDAgMCAwIDAtMTA1LjVsLTMyLjYgNUEzMTguNSAzMTguNSAwIDAgMSA4MzEgNTEyem0yMi43IDg0LjRsLTMyLTcuOWEzMTkgMzE5IDAgMCAxLTM2LjYgODguNWwyOC4zIDE3YTM0OC45IDM0OC45IDAgMCAwIDQwLjMtOTcuNnptLTI5My45IDIzMWEzMTkuMSAzMTkuMSAwIDAgMS05NS42IDBsLTQuOSAzMi42YTM1MS4zIDM1MS4zIDAgMCAwIDEwNS40IDB6bTIwOS0xMjYuMmEzMTguMSAzMTguMSAwIDAgMS02Ny42IDY3LjVsMTkuNiAyNi42YTM1NS4xIDM1NS4xIDAgMCAwIDc0LjYtNzQuM3ptLTY3LjYtNDQ2YTMxOC42IDMxOC42IDAgMCAxIDY3LjYgNjcuNmwyNi42LTE5LjhhMzU0LjYgMzU0LjYgMCAwIDAtNzQuNC03NC40em0tNDQ2IDY3LjZhMzE4LjYgMzE4LjYgMCAwIDEgNjcuNi02Ny42TDMwMyAyMjguNmEzNTQuNiAzNTQuNiAwIDAgMC03NC40IDc0LjR6bTU1OC4yIDcuMmwtMjguMyAxN2EzMTcuOCAzMTcuOCAwIDAgMSAzNi42IDg4LjNsMzItNy45YTM0OC45IDM0OC45IDAgMCAwLTQwLjMtOTcuNHpNNDY0LjIgMTk2LjZhMzE5LjEgMzE5LjEgMCAwIDEgOTUuNiAwbDQuOS0zMi42YTM1MS4zIDM1MS4zIDAgMCAwLTEwNS40IDB6TTI3Mi4xIDgwNC4xTDIwNCA4MTkuOWwxNS45LTY4LjEtMzIuMS03LjUtMTUuOSA2OC4xYTMzIDMzIDAgMCAwIDI0LjYgMzkuNyAzNC41IDM0LjUgMCAwIDAgMTUgMGw2OC4xLTE1Ljd6bS03Ny41LTg5LjJsMzIuMiA3LjQgMTEtNDcuMmEzMTYuMiAzMTYuMiAwIDAgMS0zNS41LTg2LjZsLTMyIDcuOWEzNTMuMyAzNTMuMyAwIDAgMCAzMi40IDgzLjd6bTE1NCA3MS40bC00Ny4yIDExIDcuNSAzMi4yIDM0LjctOC4xYTM0OSAzNDkgMCAwIDAgODMuNyAzMi40bDcuOS0zMmEzMTYuNyAzMTYuNyAwIDAgMS04Ni4zLTM1Ljd6TTUxMiAyMjZjLTE1OCAuMS0yODUuOSAxMjguMi0yODUuOSAyODYuMWEyODYuNyAyODYuNyAwIDAgMCA0My45IDE1MmwtMjcuNSAxMTcuNEwzNTkuOCA3NTRjMTMzLjcgODQuMSAzMTAuMyA0NCAzOTQuNC04OS42czQ0LjEtMzEwLjItODkuNS0zOTQuNEEyODYuNyAyODYuNyAwIDAgMCA1MTIgMjI2Ii8+PC9zdmc+"
   },
   "transport": "sidecar",
-  "entrypoint": "server.mjs",
+  "entrypoint": "server",
   "endpoint": "http://127.0.0.1:8792",
   "protocol": "bridge/1.7",
   "capabilities": [
@@ -40,9 +40,12 @@
   },
   "permissions": [
     "network:127.0.0.1",
-    "network:github.com",
-    "network:objects.githubusercontent.com",
-    "network:release-assets.githubusercontent.com"
+    "network:chat.signal.org",
+    "network:grpc.chat.signal.org",
+    "network:storage.signal.org",
+    "network:cdn.signal.org",
+    "network:cdn2.signal.org",
+    "network:cdn3.signal.org"
   ],
   "sessionDirHint": ".strawberry-bridges/sessions/",
   "limits": {

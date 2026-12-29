@@ -1,12 +1,14 @@
 {
   "name": "strawberry-extension-signal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "Official Strawberry Signal extension (via signal-cli JSON-RPC daemon).",
+  "description": "Official Strawberry Signal extension (Rust sidecar via presage; legacy Node/signal-cli bridge kept for rollback).",
   "scripts": {
     "start": "node server.mjs",
     "test": "node test.mjs",
+    "test:rust": "cargo test --manifest-path sidecar/Cargo.toml --features presage",
+    "build:rust": "cargo build --release --manifest-path sidecar/Cargo.toml --features presage",
     "bundle": "esbuild server.mjs --bundle --platform=node --format=esm --target=node20 --outfile=build/server.mjs"
   },
   "devDependencies": {
