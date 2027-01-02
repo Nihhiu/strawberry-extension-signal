@@ -404,6 +404,49 @@ pub fn normalize_attachments(list: Option<&Vec<Value>>) -> Option<Vec<Attachment
     }
 }
 
+/// Uma versão de mensagem editada (a última é a versão atual, `Message.text`).
+/// Espelha `MessageEditVersion` da app (`types.ts`): `{ text, at }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageEditVersion {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// Histórico após uma edição, como na app ao editar localmente: versões
+/// anteriores (sem duplicar a atual se já for a última do histórico) + a nova
+/// versão. `old_at` é o ts da versão que está prestes a ser substituída
+/// (ou `new_at` quando desconhecido); `new_at` é o ts da edição.
+pub fn appended_edit_history(
+    current: Option<&[MessageEditVersion]>,
+    old_text: &str,
+    old_at: i64,
+    new_text: &str,
+    new_at: i64,
+) -> Vec<MessageEditVersion> {
+    let mut history: Vec<MessageEditVersion> =
+        current.map(|h| h.to_vec()).unwrap_or_default();
+    // Re-aplicação da mesma edição (replay pós re-sync, em que o texto pode
+    // ter recuado para o original) não duplica versões.
+    if history.last().is_some_and(|v| v.text == new_text && v.at == new_at) {
+        return history;
+    }
+    if history.last().map(|v| v.text.as_str()) != Some(old_text)
+        && !history.iter().any(|v| v.text == old_text && v.at == old_at)
+    {
+        history.push(MessageEditVersion {
+            text: old_text.to_string(),
+            at: old_at,
+        });
+    }
+    history.push(MessageEditVersion {
+        text: new_text.to_string(),
+        at: new_at,
+    });
+    history
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -422,6 +465,12 @@ pub struct Message {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edited: Option<bool>,
+    #[serde(
+        rename = "editHistory",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub edit_history: Option<Vec<MessageEditVersion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted: Option<bool>,
     #[serde(rename = "replyTo", skip_serializing_if = "Option::is_none")]
@@ -444,6 +493,7 @@ pub struct BuildMessageInput {
     pub platform_name: String,
     pub status: Option<String>,
     pub edited: bool,
+    pub edit_history: Option<Vec<MessageEditVersion>>,
     pub deleted: bool,
     pub reply_to: Option<Value>,
     pub reactions: Option<Vec<String>>,
@@ -487,6 +537,7 @@ pub fn build_message(input: BuildMessageInput) -> Message {
             .to_string()
         })),
         edited: input.edited.then_some(true),
+        edit_history: input.edit_history.filter(|h| !h.is_empty()),
         deleted: input.deleted.then_some(true),
         reply_to,
         reactions: input.reactions.filter(|r| !r.is_empty()),
@@ -627,6 +678,8 @@ pub struct Reaction {
 #[derive(Debug, Clone)]
 pub struct EditInfo {
     pub target_timestamp: i64,
+    /// Ts do envelope da edição (dataMessage da edição), para `editHistory.at`.
+    pub timestamp: i64,
     pub text: String,
     pub attachments: Vec<AttachmentRef>,
 }
@@ -830,6 +883,7 @@ pub fn normalize_envelope(params: &Value, opts: &NormalizeOpts) -> Option<Normal
         if text.is_some() || !attachments.is_empty() {
             Some(EditInfo {
                 target_timestamp: target,
+                timestamp: ts,
                 text: text.clone().unwrap_or_default(),
                 attachments: attachments.clone(),
             })
@@ -921,6 +975,7 @@ pub fn normalize_envelope(params: &Value, opts: &NormalizeOpts) -> Option<Normal
             None
         },
         edited: false,
+        edit_history: None,
         deleted: false,
         reply_to: reply_to_value,
         reactions: None,
@@ -1005,6 +1060,40 @@ pub fn typing_of(
         author_id: Some(author_id),
         author_name,
     })
+}
+
+/// Alinhado com a expiração do indicador na app (15 s, rearmada a cada START).
+pub const TYPING_EXPIRY_MS: i64 = 15_000;
+
+/// Estado recente de typing de entrada, só em memória:
+/// `(externalId, authorId) -> expira-em (epoch ms)`, apenas para entradas `true`.
+/// Serve para sintetizar um único `typing:false` quando chega uma mensagem real
+/// do mesmo autor/conversa, sem emitir STOPs espúrios sem START recente.
+#[derive(Debug, Clone, Default)]
+pub struct TypingTracker {
+    active_until: HashMap<(String, String), i64>,
+}
+
+impl TypingTracker {
+    pub fn record(&mut self, external_id: &str, author_id: &str, typing: bool, now: i64) {
+        self.active_until.retain(|_, expires_at| *expires_at > now);
+        let key = (external_id.to_string(), author_id.to_string());
+        if typing {
+            self.active_until.insert(key, now + TYPING_EXPIRY_MS);
+        } else {
+            self.active_until.remove(&key);
+        }
+    }
+
+    /// Remove a entrada e devolve `true` só se havia um START registado e
+    /// ainda não expirado; nessa altura deve emitir-se `typing:false` uma vez.
+    pub fn take_stop_if_active(&mut self, external_id: &str, author_id: &str, now: i64) -> bool {
+        let key = (external_id.to_string(), author_id.to_string());
+        match self.active_until.remove(&key) {
+            Some(expires_at) => now < expires_at,
+            None => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1382,6 +1471,38 @@ mod tests {
         );
 
         assert!(typing_of(&json!({"foo": 1}), None, None).is_none());
+
+        // Tracker SIGNAL1: START recente -> uma mensagem real sintetiza STOP
+        // uma única vez; sem START (ou já expirado/STOP explícito) nada.
+        let mut tracker = TypingTracker::default();
+        assert!(
+            !tracker.take_stop_if_active("+351910000001", "+351910000001", 1_000),
+            "sem START registado não há STOP sintético"
+        );
+        tracker.record("+351910000001", "+351910000001", true, 1_000);
+        assert!(
+            tracker.take_stop_if_active("+351910000001", "+351910000001", 2_000),
+            "START recente: a mensagem real sintetiza typing:false"
+        );
+        assert!(
+            !tracker.take_stop_if_active("+351910000001", "+351910000001", 2_001),
+            "o STOP sintético emite-se uma só vez"
+        );
+        tracker.record("grp1", "+351910000001", true, 1_000);
+        assert!(
+            !tracker.take_stop_if_active("grp1", "+351910000002", 2_000),
+            "outro autor na mesma conversa não limpa o typing alheio"
+        );
+        assert!(
+            !tracker.take_stop_if_active("grp1", "+351910000001", 1_000 + TYPING_EXPIRY_MS),
+            "START expirado não gera STOP espúrio"
+        );
+        tracker.record("+351910000001", "+351910000001", true, 1_000);
+        tracker.record("+351910000001", "+351910000001", false, 2_000);
+        assert!(
+            !tracker.take_stop_if_active("+351910000001", "+351910000001", 2_001),
+            "STOP explícito limpa o registo"
+        );
     }
 
     #[test]
@@ -1428,6 +1549,72 @@ mod tests {
     }
 
     #[test]
+    fn edit_history_appended_and_serde_shape() {
+        // SIGNAL2: snapshot da versão antiga + nova, e edições seguintes sem
+        // duplicar a versão que já era a atual.
+        let first = appended_edit_history(None, "para editar", 3000, "editado", 7000);
+        assert_eq!(
+            first,
+            vec![
+                MessageEditVersion {
+                    text: "para editar".to_string(),
+                    at: 3000,
+                },
+                MessageEditVersion {
+                    text: "editado".to_string(),
+                    at: 7000,
+                },
+            ]
+        );
+        // Replay da mesma edição (texto recuou ao original no re-sync):
+        // histórico idêntico, sem duplicar a versão antiga nem a nova.
+        let replay = appended_edit_history(Some(&first), "para editar", 3000, "editado", 7000);
+        assert_eq!(replay, first);
+        let second = appended_edit_history(Some(&first), "editado", 7000, "editado 2", 8000);
+        assert_eq!(second.len(), 3, "sem duplicar a versão atual anterior");
+        assert_eq!(second[1].text, "editado");
+        assert_eq!(second[2].at, 8000);
+
+        // Wire: `editHistory` como na app; sem histórico, campo omitido.
+        let mut m = build_message(BuildMessageInput {
+            id: "x:1".into(),
+            conversation_id: "com.strawberry.signal:x".into(),
+            side: "in".into(),
+            author_name: "Ana".into(),
+            text: "editado".into(),
+            ts: Some(3000),
+            platform_name: "Signal".into(),
+            status: None,
+            edited: true,
+            edit_history: Some(first.clone()),
+            deleted: false,
+            reply_to: None,
+            reactions: None,
+            attachments: None,
+        });
+        let v = serde_json::to_value(&m).expect("message json");
+        assert_eq!(v["editHistory"][0]["text"], "para editar");
+        assert_eq!(v["editHistory"][0]["at"], 3000);
+        assert_eq!(v["editHistory"][1]["text"], "editado");
+        assert_eq!(v["editHistory"][1]["at"], 7000);
+        m.edit_history = None;
+        let v = serde_json::to_value(&m).expect("message json");
+        assert!(v.get("editHistory").is_none(), "sem histórico, sem campo");
+
+        // Stores antigos com editHistory desserializam para o campo tipado.
+        let back: Message = serde_json::from_value(json!({
+            "id": "x:1", "conversationId": "com.strawberry.signal:x", "side": "in",
+            "authorName": "Ana", "text": "editado", "atLabel": "",
+            "editHistory": [{"text": "para editar", "at": 3000}]
+        }))
+        .expect("message from json");
+        assert_eq!(back.edit_history, Some(vec![MessageEditVersion {
+            text: "para editar".to_string(),
+            at: 3000,
+        }]));
+    }
+
+    #[test]
     fn build_message_and_conversation_shapes() {
         let m = build_message(BuildMessageInput {
             id: "x:1".into(),
@@ -1439,6 +1626,7 @@ mod tests {
             platform_name: "Signal".into(),
             status: None,
             edited: false,
+            edit_history: None,
             deleted: false,
             reply_to: None,
             reactions: None,
@@ -1459,6 +1647,7 @@ mod tests {
                 platform_name: "Signal".into(),
                 status: None,
                 edited: false,
+                edit_history: None,
                 deleted: false,
                 reply_to: None,
                 reactions: None,

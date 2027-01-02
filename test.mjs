@@ -367,6 +367,21 @@ writeFileSync(fixturePath, JSON.stringify({
       source: "+351910000001", sourceNumber: "+351910000001", sourceUuid: "uuid-ana", timestamp: 1790000012000,
       typingMessage: { action: "STOP_TYPING", timestamp: 1790000012000 },
     },
+    {
+      // SIGNAL1: START outra vez — a mensagem seguinte do mesmo autor tem de
+      // sintetizar typing:false ANTES do broadcast da mensagem; a segunda
+      // mensagem (já sem START registado) não pode gerar STOP espúrio.
+      source: "+351910000001", sourceNumber: "+351910000001", sourceUuid: "uuid-ana", timestamp: 1790000013000,
+      typingMessage: { action: "START_TYPING", timestamp: 1790000013000 },
+    },
+    {
+      source: "+351910000001", sourceNumber: "+351910000001", sourceName: "Ana Martins", timestamp: 1790000014000,
+      dataMessage: { timestamp: 1790000014000, message: "chegou depois do typing" },
+    },
+    {
+      source: "+351910000001", sourceNumber: "+351910000001", sourceName: "Ana Martins", timestamp: 1790000015000,
+      dataMessage: { timestamp: 1790000015000, message: "sem typing antes" },
+    },
   ],
 }));
 
@@ -859,6 +874,19 @@ try {
   const editMsg = afterEdit.find((m) => m.id === sent.id);
   assert.equal(editMsg?.text, "texto editado", "mensagem editada fica com o texto novo");
   assert.equal(editMsg?.edited, true, "mensagem editada fica marcada edited");
+  // SIGNAL2: snapshot anterior + nova guardado localmente (espelho do Rust).
+  assert.deepEqual(
+    editMsg?.editHistory?.map((v) => v.text),
+    // O daemon falso reutiliza o mesmo ts em cada send: o texto corrente desta
+    // mensagem à hora da edição é o do envio pós-timeout.
+    ["depois do timeout", "texto editado"],
+    "edição própria guarda editHistory [anterior, atual]",
+  );
+  assert.equal(editMsg?.editHistory?.[0]?.at, Number(sentTs), "at anterior = ts original");
+  assert.ok(
+    Number.isFinite(editMsg?.editHistory?.[1]?.at) && editMsg.editHistory[1].at > 0,
+    "at atual = hora da edição (relógio local; os ts da fixture são sintéticos)",
+  );
   const logEdit = readFileSync(logPath, "utf8");
   assert.ok(
     logEdit.includes(`"editTimestamp":${sentTs}`) && logEdit.includes('"message":"texto editado"'),
@@ -1118,12 +1146,28 @@ try {
   });
   const editedMsg = editedList.find((m) => m.id.endsWith(":1790000006000"));
   assert.equal(editedMsg.edited, true, "mensagem editada recebida fica marcada edited");
+  assert.deepEqual(
+    editedMsg.editHistory,
+    [
+      { text: "para editar", at: 1790000006000 },
+      { text: "para editar (editado)", at: 1790000007000 },
+    ],
+    "edição recebida guarda editHistory [original@ts, nova@ts da edição]",
+  );
   assert.equal(editedList.filter((m) => m.id.endsWith(":1790000006000")).length, 1, "edição recebida não cria mensagem nova");
 
   // ---- Edição própria via telemóvel (syncMessage.sentMessage.editMessage) ----
   const phoneEdited = editedList.find((m) => m.id.endsWith(":1790000020000"));
   assert.equal(phoneEdited?.text, "minha para editar no telemóvel (editada)", `edição via sync aplica-se: ${JSON.stringify(phoneEdited)}`);
   assert.equal(phoneEdited?.edited, true, "mensagem editada via telemóvel fica marcada edited");
+  assert.deepEqual(
+    phoneEdited?.editHistory,
+    [
+      { text: "minha para editar no telemóvel", at: 1790000020000 },
+      { text: "minha para editar no telemóvel (editada)", at: 1790000021000 },
+    ],
+    "edição via sync guarda editHistory",
+  );
   assert.equal(editedList.filter((m) => m.id.endsWith(":1790000020000")).length, 1, "edição via sync não cria mensagem nova");
 
   // ---- Edição em grupo (groupId dentro de editMessage.dataMessage) ----
@@ -1133,6 +1177,14 @@ try {
   });
   const groupEdited = groupEditedList.find((m) => m.id.endsWith(":1790000022000"));
   assert.equal(groupEdited?.edited, true, "mensagem de grupo editada fica marcada edited");
+  assert.deepEqual(
+    groupEdited?.editHistory,
+    [
+      { text: "grupo para editar", at: 1790000022000 },
+      { text: "grupo para editar (editado)", at: 1790000023000 },
+    ],
+    "edição de grupo guarda editHistory",
+  );
   assert.equal(groupEditedList.filter((m) => m.id.endsWith(":1790000022000")).length, 1, "edição de grupo não cria mensagem nova");
 
   // ---- Formatação de entrada: textStyles -> marcadores do manifesto ----
@@ -1208,8 +1260,236 @@ try {
     sseText.includes('"conversationId":"com.strawberry.signal:+351910000001","typing":false'),
     `STOP_TYPING chega por SSE: ${sseText.slice(-600)}`,
   );
+  // SIGNAL1: no replay, o START extra + mensagem real da Ana sintetiza um
+  // typing:false ANTES do broadcast dessa mensagem; a mensagem seguinte (sem
+  // START registado) não gera STOP espúrio (total DM: explícito + sintético).
+  const DM_TYPING_FALSE = '"conversationId":"com.strawberry.signal:+351910000001","typing":false';
+  await waitFor(
+    async () =>
+      sseText.includes("chegou depois do typing") &&
+      sseText.split(DM_TYPING_FALSE).length - 1 >= 2 &&
+      sseText.includes("sem typing antes")
+        ? true
+        : null,
+    10000,
+  );
+  const depoisIdx = sseText.indexOf("chegou depois do typing");
+  const depoisUpdatedIdx = sseText.lastIndexOf('"type":"message.updated"', depoisIdx);
+  const sinteticoIdx = sseText.lastIndexOf(DM_TYPING_FALSE, depoisUpdatedIdx);
+  assert.ok(
+    sinteticoIdx >= 0 && sinteticoIdx < depoisUpdatedIdx,
+    `typing:false sintético chega antes de message.updated da mensagem pós-typing: ${sseText.slice(Math.max(0, sinteticoIdx - 120), depoisUpdatedIdx + 120)}`,
+  );
+  assert.equal(
+    sseText.split(DM_TYPING_FALSE).length - 1,
+    2,
+    "sem START recente não há STOP sintético espúrio na mensagem seguinte",
+  );
   sseCtrl.abort();
   await ssePromise;
+
+  // ---- Attachments page (Fase 2 Signal, D3/D5): paginação por entradas ----
+  // Bruno (+351910000002) não tem mensagens com anexos até aqui: semeamos
+  // duas via send (A com 3 anexos, B com 2) e exercitamos a rota HTTP +
+  // handler mjs com a mesma semântica do Rust (paridade onde aplicável).
+  const attPathBruno = `/conversations/${encodeURIComponent("+351910000002")}/attachments`;
+  const getAtts = async (qs = "") => {
+    const r = await fetch(`${BASE}${attPathBruno}${qs}`);
+    return { status: r.status, body: await r.json() };
+  };
+  const attNames = (body) => body.entries.map((e) => e.attachment.name);
+  const ATT_ALLOWLIST = new Set(["name", "kind", "mimeType", "url", "sizeBytes", "meta", "waveform", "durationMs"]);
+
+  const capsAtt = await getJson("/capabilities");
+  assert.equal(capsAtt.protocol, "bridge/1.7", "attachments.page não muda o protocolo");
+  assert.ok(capsAtt.features?.includes("attachments.page"), `feature attachments.page anunciada: ${JSON.stringify(capsAtt.features)}`);
+
+  const sendAttsRes = await postJson("/messages/send", {
+    conversationId: "+351910000002", text: "",
+    attachments: [
+      { name: "a1.png", kind: "image", mimeType: "image/png", dataBase64: TINY_PNG_B64 },
+      { name: "a2.png", kind: "image", mimeType: "image/png", dataBase64: TINY_PNG_B64 },
+      { name: "a3.ogg", kind: "audio", mimeType: "audio/ogg", dataBase64: TINY_PNG_B64, durationMs: 4321 },
+    ],
+  });
+  assert.equal(sendAttsRes.status, 200, "semear msg A (3 anexos) devolve 200");
+  const attA = sendAttsRes.body;
+  assert.equal(attA.attachments?.length, 3);
+  const sendAttsResB = await postJson("/messages/send", {
+    conversationId: "+351910000002", text: "",
+    attachments: [
+      { name: "b1.mp4", kind: "video", mimeType: "video/mp4", dataBase64: TINY_PNG_B64 },
+      { name: "b2.pdf", kind: "file", mimeType: "application/pdf", dataBase64: TINY_PNG_B64 },
+    ],
+  });
+  assert.equal(sendAttsResB.status, 200, "semear msg B (2 anexos) devolve 200");
+  const attB = sendAttsResB.body;
+  assert.equal(attB.attachments?.length, 2);
+
+  // Edita A: a mensagem passa a ter editHistory/texto — nada disso pode sair
+  // nas entradas de anexos (allowlist D3.6).
+  const editAttRes = await postJson("/messages/edit", {
+    conversationId: "+351910000002", messageId: attA.id, text: "a1 editada",
+  });
+  assert.equal(editAttRes.status, 200, "editar msg A devolve 200");
+
+  const allAtts = await getAtts("?limit=200");
+  assert.equal(allAtts.status, 200);
+  assert.deepEqual(attNames(allAtts.body),
+    ["b1.mp4", "b2.pdf", "a1.png", "a2.png", "a3.ogg"],
+    "ordem mais-recente→mais-antiga, ordem original dentro da mensagem");
+  assert.equal(allAtts.body.total, 5);
+  assert.equal(allAtts.body.hasMore, false);
+  assert.ok(!("nextCursor" in allAtts.body), "sem nextCursor na última página");
+  assert.deepEqual(allAtts.body.entries.map((e) => e.messageId),
+    [attB.id, attB.id, attA.id, attA.id, attA.id]);
+  for (const entry of allAtts.body.entries) {
+    assert.ok(Number.isFinite(entry.ts), "entrada traz ts da mensagem");
+    assert.ok(!("text" in entry) && !("editHistory" in entry) && !("dataBase64" in entry),
+      `allowlist: entrada sem text/editHistory/dataBase64: ${JSON.stringify(entry)}`);
+    for (const k of Object.keys(entry.attachment)) {
+      assert.ok(ATT_ALLOWLIST.has(k), `allowlist: campo ${k} fora dos 8 permitidos`);
+    }
+    assert.ok(!("id" in entry.attachment) && !("dataBase64" in entry.attachment),
+      "allowlist: anexo sem id/dataBase64");
+  }
+  assert.equal(
+    allAtts.body.entries.find((e) => e.attachment.name === "a3.ogg")?.attachment.durationMs,
+    4321, "durationMs preservado na allowlist");
+
+  // limit conta ENTRADAS: limit=1 devolve a msg B inteira (2 > 1, nunca cortada).
+  const pageAtt1 = await getAtts("?limit=1");
+  assert.deepEqual(attNames(pageAtt1.body), ["b1.mp4", "b2.pdf"],
+    "1.ª mensagem da página excede limit=1 inteira");
+  assert.equal(pageAtt1.body.hasMore, true);
+  assert.equal(pageAtt1.body.nextCursor, attB.id);
+  const pageAtt2 = await getAtts(`?limit=1&before=${encodeURIComponent(attB.id)}`);
+  assert.deepEqual(attNames(pageAtt2.body), ["a1.png", "a2.png", "a3.ogg"],
+    "continuação devolve a msg A inteira, sem repetir B");
+  assert.equal(pageAtt2.body.hasMore, false);
+  assert.deepEqual([...attNames(pageAtt1.body), ...attNames(pageAtt2.body)],
+    attNames(allAtts.body), "cadeia por cursor = lista completa, sem repetir/saltar");
+
+  // Mensagem a seguir que excede o resto da página fica para a página seguinte.
+  const pageAtt4 = await getAtts("?limit=4");
+  assert.deepEqual(attNames(pageAtt4.body), ["b1.mp4", "b2.pdf"],
+    "A (3) excederia limit=4 depois de B (2) → fica de fora, inteira");
+  assert.equal(pageAtt4.body.nextCursor, attB.id);
+  const pageAtt4b = await getAtts(`?limit=4&before=${encodeURIComponent(attB.id)}`);
+  assert.deepEqual(attNames(pageAtt4b.body), ["a1.png", "a2.png", "a3.ogg"]);
+  assert.equal(pageAtt4b.body.hasMore, false);
+
+  // Filtro kind por categoria de apresentação.
+  assert.deepEqual(attNames((await getAtts("?kind=image")).body), ["a1.png", "a2.png"]);
+  assert.deepEqual(attNames((await getAtts("?kind=audio")).body), ["a3.ogg"]);
+  assert.deepEqual(attNames((await getAtts("?kind=video")).body), ["b1.mp4"]);
+  assert.deepEqual(attNames((await getAtts("?kind=file")).body), ["b2.pdf"]);
+
+  // Erros: kind/limit inválidos → 400, cursor inexistente → 410.
+  const kindBogus = await getAtts("?kind=bogus");
+  assert.equal(kindBogus.status, 400, "kind inválido devolve 400");
+  assert.match(kindBogus.body.error ?? "", /kind/);
+  const limitZero = await getAtts("?limit=0");
+  assert.equal(limitZero.status, 400, "limit=0 devolve 400");
+  const limitAbc = await getAtts("?limit=abc");
+  assert.equal(limitAbc.status, 400, "limit=abc devolve 400");
+  const cursorBogus = await getAtts("?before=nao-existe");
+  assert.equal(cursorBogus.status, 410, "cursor inexistente devolve 410");
+  assert.match(cursorBogus.body.error ?? "", /cursor inválido/);
+
+  // Apagar B (tombstone): os anexos saem da página, como no endpoint de mensagens.
+  const delAttB = await postJson("/messages/delete", {
+    conversationId: "+351910000002", messageId: attB.id,
+  });
+  assert.equal(delAttB.status, 200, "apagar msg B devolve 200");
+  const afterDelAtts = await getAtts("?limit=200");
+  assert.deepEqual(attNames(afterDelAtts.body), ["a1.png", "a2.png", "a3.ogg"],
+    "mensagem apagada fica de fora dos anexos");
+  assert.equal(afterDelAtts.body.total, 3);
+
+  // Sticker + campos sujos: só alcançável via store semeada (o send do mjs
+  // não produz kind sticker). Reinicia a bridge sobre a store editada.
+  // Espera pelo debounce de save (250 ms) antes de parar: o kill pode não
+  // dar tempo ao shutdown de gravar A/B em disco.
+  await new Promise((r) => setTimeout(r, 600));
+  await stopServer();
+  const attStorePath = join(sessionDir, "bridge-store.json");
+  const attStore = JSON.parse(readFileSync(attStorePath, "utf8"));
+  const brunoList = attStore.messagesByConv?.["+351910000002"] ?? [];
+  brunoList.push({
+    id: "+351910000002:1790000099001", conversationId: "com.strawberry.signal:+351910000002",
+    side: "in", authorName: "Bruno Profile", text: "texto que não pode sair",
+    ts: 1790000099001, atLabel: "21:00", status: "received", edited: true,
+    editHistory: [{ text: "antes", at: 1790000099000 }],
+    attachments: [
+      {
+        name: "stk.webp", kind: "sticker", mimeType: "image/webp", url: "/media/stk",
+        sizeBytes: 99, meta: "WEBP", waveform: [0.5], durationMs: 77,
+        id: "stk-id", width: 10, text: "não pode sair", dataBase64: "AAAA",
+        editHistory: [{ text: "x", at: 1 }],
+      },
+      {
+        name: "img-depois.png", kind: "image", mimeType: "image/png", url: "/media/imgx",
+        sizeBytes: 10, meta: "PNG", id: "imgx-id", dataBase64: "BBBB",
+      },
+    ],
+  });
+  brunoList.push({
+    id: "+351910000002:1790000099002", conversationId: "com.strawberry.signal:+351910000002",
+    side: "in", authorName: "Bruno Profile", text: "[mensagem apagada]",
+    ts: 1790000099002, atLabel: "21:00", status: "received", deleted: true,
+    attachments: [{
+      name: "apagado.png", kind: "image", mimeType: "image/png", url: "/media/apagado",
+    }],
+  });
+  attStore.messagesByConv = { ...(attStore.messagesByConv ?? {}), "+351910000002": brunoList };
+  writeFileSync(attStorePath, JSON.stringify(attStore));
+  startServer();
+  await waitFor(async () => {
+    const r = await fetch(`${BASE}/health`);
+    return r.ok ? true : null;
+  });
+  await waitFor(async () => {
+    const a = await getJson("/auth/status");
+    return a.state === "logged_in" ? a : null;
+  });
+  await waitFor(async () => {
+    const list = await getJson(`/conversations/${encodeURIComponent("+351910000002")}/messages`);
+    return list.some((m) => m.id === "+351910000002:1790000099001") ? list : null;
+  });
+  const capsAtt2 = await getJson("/capabilities");
+  assert.ok(capsAtt2.features?.includes("attachments.page"), "feature mantida após restart");
+
+  const stickerAtts = await getAtts("?kind=sticker");
+  assert.deepEqual(attNames(stickerAtts.body), ["stk.webp"],
+    "precedência sticker: webp sticker não conta como image");
+  const stkAtt = stickerAtts.body.entries[0]?.attachment;
+  assert.deepEqual(stkAtt?.waveform, [0.5], "waveform da allowlist preservado");
+  assert.equal(stkAtt?.durationMs, 77);
+  for (const k of Object.keys(stkAtt ?? {})) {
+    assert.ok(ATT_ALLOWLIST.has(k), `allowlist sticker: campo ${k} fora dos 8`);
+  }
+  assert.ok(!("text" in (stkAtt ?? {})) && !("editHistory" in (stkAtt ?? {})) &&
+    !("dataBase64" in (stkAtt ?? {})) && !("id" in (stkAtt ?? {})) && !("width" in (stkAtt ?? {})),
+    "allowlist sticker: sem text/editHistory/dataBase64/id/width");
+  assert.ok(!("text" in (stickerAtts.body.entries[0] ?? {})) &&
+    !("editHistory" in (stickerAtts.body.entries[0] ?? {})),
+    "entrada sticker sem text/editHistory da mensagem");
+
+  const imagesAtts = await getAtts("?kind=image");
+  assert.ok(attNames(imagesAtts.body).includes("img-depois.png"), "kind=image inclui a imagem pós-sticker");
+  assert.ok(!attNames(imagesAtts.body).includes("stk.webp"), "kind=image exclui o sticker");
+  assert.ok(!attNames(imagesAtts.body).includes("apagado.png"), "apagada semeada excluída");
+
+  const firstManual = await getAtts("?limit=1");
+  assert.deepEqual(attNames(firstManual.body), ["stk.webp", "img-depois.png"],
+    "msg manual inteira (2) excede limit=1 sem cortar");
+  assert.equal(firstManual.body.nextCursor, "+351910000002:1790000099001");
+  const restManual = await getAtts(`?limit=200&before=${encodeURIComponent("+351910000002:1790000099001")}`);
+  assert.deepEqual(attNames(restManual.body), ["a1.png", "a2.png", "a3.ogg"],
+    "continuação após a manual: só A (B apagada), sem repetir a manual");
+  assert.equal(restManual.body.hasMore, false);
+  assert.equal(restManual.body.total, 5, "total pós-filtro = manual(2) + A(3)");
 
   await stopServer();
 

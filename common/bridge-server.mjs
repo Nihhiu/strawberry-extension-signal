@@ -1,6 +1,6 @@
 // Strawberry — harness partilhado das bridges (protocolo Bridge v1).
 //
-// Cada bridge real (Telegram, Matrix, Email) é um servidor HTTP local
+// Cada bridge real é um servidor HTTP local
 // que implementa exatamente os mesmos endpoints da bridge de exemplo
 // (samples/echo-bridge): /health, /capabilities, /conversations,
 // /conversations/:id/messages, /messages/send|edit|react|hide|delete|typing|read e /events (SSE).
@@ -184,6 +184,9 @@ export class BridgeError extends Error {
  *  - search({conversationId,q,limit}) (opcional, Bridge v1.3):
  *    devolve { messages: Message[], total?: number } do histórico do provider.
  *    Sem handler → 501 (a app degrada para pesquisa local honesta).
+ *  - attachments({conversationId,limit,before,kind}) (opcional, attachments.page):
+ *    devolve { entries, hasMore, nextCursor?, total } (paginado por entradas,
+ *    mensagem nunca cortada). Sem handler → 501 (a app degrada para a Fase 1).
  *  - react(body): Promise<void>
  *  - typing(body: {conversationId, typing}) (opcional): avisa o provider de
  *    que o utilizador está (ou deixou de estar) a escrever nesta app.
@@ -219,12 +222,15 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
   const authToken = process.env.STRAWBERRY_BRIDGE_TOKEN || token || null;
 
   // Bridge v1.7: protocolo e features anunciados tanto em stdio como em HTTP.
+  // attachments.page (D3): só anunciado com handler attachments; sem ele,
+  // dispatch/rota devolvem 501 e a app degrada para a Fase 1.
   function capabilitiesPayload() {
     const features = [
       "messages.page",
       ...(typeof handlers.getMedia === "function" || typeof handlers.getMediaFile === "function"
         ? ["media.file"]
         : []),
+      ...(typeof handlers.attachments === "function" ? ["attachments.page"] : []),
     ];
     return { capabilities, protocol: "bridge/1.7", features };
   }
@@ -312,6 +318,11 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
         const list = await loadMessages(q.conversationId);
         if (!wantsPage) return list;
         return paginateMessages(list, q);
+      }
+      case "attachments": {
+        if (typeof handlers.attachments !== "function")
+          throw new BridgeError("attachments não implementado nesta bridge", 501);
+        return handlers.attachments(params ?? {});
       }
       case "send":
         return handlers.send(params);
@@ -409,6 +420,23 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
           paginateMessages(list, {
             ...(hasLimit ? { limit: url.searchParams.get("limit") } : {}),
             ...(hasBefore ? { before: url.searchParams.get("before") } : {}),
+          }),
+        );
+      }
+
+      const attachmentsMatch = path.match(/^\/conversations\/([^/]+)\/attachments$/);
+      if (attachmentsMatch && req.method === "GET") {
+        // attachments.page (opcional): sem handler → 501, a app degrada para a Fase 1.
+        if (typeof handlers.attachments !== "function")
+          return sendJson(res, 501, { error: "attachments não implementado nesta bridge" });
+        return sendJson(
+          res,
+          200,
+          await handlers.attachments({
+            conversationId: decodeURIComponent(attachmentsMatch[1]),
+            ...(url.searchParams.has("limit") ? { limit: url.searchParams.get("limit") } : {}),
+            ...(url.searchParams.has("before") ? { before: url.searchParams.get("before") } : {}),
+            ...(url.searchParams.has("kind") ? { kind: url.searchParams.get("kind") } : {}),
           }),
         );
       }

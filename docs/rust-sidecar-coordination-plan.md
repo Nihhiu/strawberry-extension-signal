@@ -44,7 +44,7 @@ B and C do not need to talk to each other.
 - Host resolution order: (1) `manifest.json` `entrypoint` in the bridge dir if
   allowlisted and the file exists; (2) probe platform binary (`server.exe`,
   `server` on Windows; `server` elsewhere); (3) `server.mjs` via `node`
-  (back-compat for whatsapp/messenger/instagram and old signal packages).
+  (back-compat for older sidecar packages).
 - Rust sidecar env: `STRAWBERRY_TRANSPORT=stdio|http`, `PORT` (default 8792),
   `STRAWBERRY_BRIDGE_TOKEN`, `STRAWBERRY_SESSION_DIR` ?? `SIGNAL_SESSION_DIR`
   ?? `./session`, `STRAWBERRY_MEDIA_INLINE_MAX_BYTES`.

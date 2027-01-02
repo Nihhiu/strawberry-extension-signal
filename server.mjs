@@ -73,12 +73,158 @@ const messagesByConv = new Map(); // externalId -> Message[]
 const records = new Map(); // message.id -> {externalId, signalTs, authorId, authorNumber, authorName}
 const hiddenByConv = new Map(); // externalId -> Set<messageId> ocultadas pelo utilizador (não voltam no sync)
 const avatarUrls = new Map(); // externalId -> /media/avatar-<hash> (bytes já descarregados pelo signal-cli)
+const typingActive = new Map(); // SIGNAL1: `${externalId}\0${authorId}` -> expira-em (só START recentes, em memória)
 
 // Limites dos caches internos (as mensagens visíveis continuam nas últimas
 // 100 por conversa; metadados/caches auxiliares não podem crescer sem fim).
 const MAX_MESSAGES_PER_CONV = 100;
 const MAX_HIDDEN_IDS_PER_CONV = 500;
 const MAX_AVATAR_TRIED = 2000;
+// SIGNAL1: alinhado com a expiração do indicador na app (15 s, rearmada a cada START).
+const TYPING_EXPIRY_MS = 15_000;
+
+function typingKey(externalId, authorId) {
+  return `${externalId}\0${authorId ?? externalId}`;
+}
+
+/** Regista/limpa um typing de entrada (ver TypingTracker no Rust). */
+function recordTypingState(externalId, authorId, typing, now = Date.now()) {
+  for (const [key, expiresAt] of typingActive) {
+    if (expiresAt <= now) typingActive.delete(key);
+  }
+  const key = typingKey(externalId, authorId);
+  if (typing) typingActive.set(key, now + TYPING_EXPIRY_MS);
+  else typingActive.delete(key);
+}
+
+/** Consome um START registado: true só se existia e não expirou (uma vez). */
+function takeTypingStop(externalId, authorId, now = Date.now()) {
+  const key = typingKey(externalId, authorId);
+  const expiresAt = typingActive.get(key);
+  if (expiresAt == null) return false;
+  typingActive.delete(key);
+  return now < expiresAt;
+}
+
+/**
+ * SIGNAL2: histórico após uma edição, como na app — versões anteriores (sem
+ * duplicar a atual se já for a última) + a nova. Chamar ANTES de sobrescrever
+ * `message.text`; o protocolo só traz o texto novo, o anterior vive só aqui.
+ */
+function appendedEditHistory(message, newText, editAt) {
+  const history = Array.isArray(message.editHistory) ? [...message.editHistory] : [];
+  const oldText = message.text ?? "";
+  const oldAt = Number.isFinite(message.ts) ? message.ts : editAt;
+  // Replay da mesma edição (após re-sync recuar o texto) não duplica versões.
+  const last = history[history.length - 1];
+  if (last?.text === newText && last?.at === editAt) return history;
+  if (
+    last?.text !== oldText &&
+    !history.some((v) => v.text === oldText && v.at === oldAt)
+  ) {
+    history.push({ text: oldText, at: oldAt });
+  }
+  history.push({ text: newText, at: editAt });
+  return history;
+}
+
+// ---- Attachments page (Fase 2, D3/D5): espelho de `paginate_attachments`
+// do Rust. `list` é Message[] ascendente já apresentado (o mesmo que o
+// endpoint de mensagens serve). limit conta ENTRADAS pós-filtro kind,
+// mensagem nunca cortada entre páginas, cursor = messageId da última
+// incluída, allowlist de 8 campos por anexo.
+const ATTACHMENTS_PAGE_DEFAULT_LIMIT = 50;
+const ATTACHMENTS_PAGE_MAX_LIMIT = 200;
+const ATTACHMENT_ALLOWLIST = ["name", "kind", "mimeType", "url", "sizeBytes", "meta", "waveform", "durationMs"];
+const ATTACHMENT_PAGE_KINDS = new Set(["image", "video", "audio", "sticker", "file"]);
+
+function parseAttachmentsLimit(raw) {
+  if (raw === undefined || raw === null) return ATTACHMENTS_PAGE_DEFAULT_LIMIT;
+  let n;
+  if (typeof raw === "number") n = raw;
+  else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) n = Number(raw.trim());
+  else throw new BridgeError("limit inválido", 400);
+  if (!Number.isInteger(n) || n <= 0) throw new BridgeError("limit inválido", 400);
+  return Math.min(n, ATTACHMENTS_PAGE_MAX_LIMIT);
+}
+
+/** Categoria de apresentação (people.ts attachmentCategory): sticker →
+ *  image → video → audio (voice conta) → file. */
+function attachmentCategory(att) {
+  const kind = att?.kind;
+  const mime = typeof att?.mimeType === "string" ? att.mimeType : "";
+  if (kind === "sticker") return "sticker";
+  if (kind === "image" || mime.startsWith("image/")) return "image";
+  if (kind === "video" || mime.startsWith("video/")) return "video";
+  if (kind === "audio" || kind === "voice" || mime.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+function sanitizedAttachment(att) {
+  const out = {};
+  for (const key of ATTACHMENT_ALLOWLIST) {
+    if (att?.[key] !== undefined && att?.[key] !== null) out[key] = att[key];
+  }
+  return out;
+}
+
+function attachmentGroups(list, kind) {
+  const groups = [];
+  for (const m of list ?? []) {
+    if (!m || m.deleted) continue;
+    if (typeof m.id !== "string") continue;
+    const ts = Number.isFinite(m.ts) ? m.ts : Number.isFinite(m.sentAt) ? m.sentAt : undefined;
+    const entries = [];
+    for (const att of Array.isArray(m.attachments) ? m.attachments : []) {
+      if (!att || typeof att !== "object") continue;
+      if (kind && attachmentCategory(att) !== kind) continue;
+      entries.push({
+        messageId: m.id,
+        ...(ts !== undefined ? { ts } : {}),
+        attachment: sanitizedAttachment(att),
+      });
+    }
+    if (entries.length) groups.push({ messageId: m.id, entries });
+  }
+  return groups;
+}
+
+function paginateAttachments(list, params = {}) {
+  const limit = parseAttachmentsLimit(params?.limit);
+  let kind = null;
+  if (params?.kind !== undefined && params?.kind !== null) {
+    if (typeof params.kind !== "string" || !ATTACHMENT_PAGE_KINDS.has(params.kind)) {
+      throw new BridgeError("kind inválido", 400);
+    }
+    kind = params.kind;
+  }
+  const arr = Array.isArray(list) ? list : [];
+  const total = attachmentGroups(arr, kind).reduce((sum, g) => sum + g.entries.length, 0);
+  let end = arr.length;
+  if (typeof params?.before === "string" && params.before.length > 0) {
+    const idx = arr.findIndex((m) => m && m.id === params.before);
+    if (idx < 0) throw new BridgeError("cursor inválido", 410);
+    end = idx;
+  }
+  const groups = attachmentGroups(arr.slice(0, end), kind).reverse();
+  const entries = [];
+  let lastIncluded = null;
+  let hasMore = false;
+  for (const group of groups) {
+    if (entries.length && entries.length + group.entries.length > limit) {
+      hasMore = true;
+      break;
+    }
+    entries.push(...group.entries);
+    lastIncluded = group.messageId;
+  }
+  return {
+    entries,
+    hasMore,
+    ...(hasMore && lastIncluded ? { nextCursor: lastIncluded } : {}),
+    total,
+  };
+}
 
 /** Mantém apenas os `max` elementos mais recentes de um Set (ordem de inserção). */
 function capSet(set, max) {
@@ -102,7 +248,7 @@ function pruneOrphanRecords() {
   }
 }
 
-// ---- Persistência local (sessão/bridge-store.json, como o WhatsApp) ----
+// ---- Persistência local (sessão/bridge-store.json) ----
 // O signal-cli não reenvia histórico ao religar: sem isto, reiniciar a
 // bridge perdia as conversas já recebidas.
 function loadStore() {
@@ -344,6 +490,27 @@ function presentMessage(message, externalId) {
   return { ...message, authorName, replyTo };
 }
 
+/**
+ * SIGNAL1: ao aplicar mensagem inbound do mesmo autor/conversa, encerra um
+ * typing registado com typing:false (antes do broadcast da mensagem). Sem
+ * START recente/não expirado, takeTypingStop devolve false: sem STOP espúrio.
+ */
+function broadcastTypingStopIfActive(norm) {
+  if (norm.message.side !== "in") return;
+  const rawAuthor = norm.authorId ?? norm.authorNumber ?? null;
+  const authorId = rawAuthor
+    ? (contactAliases.get(String(rawAuthor)) ?? String(rawAuthor))
+    : norm.externalId;
+  if (takeTypingStop(norm.externalId, authorId)) {
+    broadcast("typing", {
+      conversationId: norm.message.conversationId,
+      typing: false,
+      authorId,
+      ...(norm.message.authorName ? { authorName: norm.message.authorName } : {}),
+    });
+  }
+}
+
 function applyNormalized(norm, { broadcastIt = true } = {}) {
   if (hiddenByConv.get(norm.externalId)?.has(norm.message.id)) return norm.message;
   const sortTs = Number(norm.message.id.split(":").pop()) || Date.now();
@@ -356,7 +523,14 @@ function applyNormalized(norm, { broadcastIt = true } = {}) {
     if ((STATUS_RANK[list[existingIdx].status] ?? 0) > (STATUS_RANK[stored.status] ?? 0)) {
       stored.status = list[existingIdx].status;
     }
+    // SIGNAL2: re-sync/eco nunca apaga o histórico guardado; com histórico a
+    // mensagem conta como editada mesmo que o incoming não o diga.
+    if (list[existingIdx].editHistory?.length && !stored.editHistory?.length) {
+      stored.editHistory = list[existingIdx].editHistory;
+      stored.edited = true;
+    }
     list[existingIdx] = stored;
+    broadcastTypingStopIfActive(norm);
     broadcast("message.updated", { conversationId: norm.message.conversationId, message: presentMessage(stored, norm.externalId) });
   } else {
     stored = norm.message;
@@ -378,6 +552,7 @@ function applyNormalized(norm, { broadcastIt = true } = {}) {
       { incoming: norm.message.side === "in" },
     );
     if (broadcastIt) {
+      broadcastTypingStopIfActive(norm);
       broadcast("message.created", { conversationId: norm.message.conversationId, message: presentMessage(stored, norm.externalId) });
       // Conversa que não existia: avisar a app para ressincronizar a lista
       // (título/grupo/avatar certos) em vez de só apanhar a mensagem.
@@ -479,6 +654,7 @@ const cli = createSignalCli({
       const authorName = typing.authorId
         ? displayNameOf(typing.authorId, quoteNameOpts())
         : typing.authorName;
+      recordTypingState(typing.externalId, typing.authorId ?? typing.externalId, typing.typing);
       broadcast("typing", {
         conversationId: `${PROVIDER_ID}:${typing.externalId}`,
         typing: typing.typing,
@@ -545,6 +721,13 @@ const cli = createSignalCli({
         }
       }
       if (target) {
+        // SIGNAL2: snapshot anterior + nova ANTES de sobrescrever. Sem alvo
+        // local só se regista o erro abaixo — não se inventa histórico.
+        target.editHistory = appendedEditHistory(
+          target,
+          norm.edit.text,
+          Number.isFinite(norm.message?.ts) ? norm.message.ts : Date.now(),
+        );
         target.text = norm.edit.text;
         target.edited = true;
         if (norm.edit.attachments?.length) target.attachments = norm.edit.attachments;
@@ -1127,6 +1310,17 @@ const server = createBridgeServer({
         .filter((m) => !hidden?.has(m.id))
         .map((m) => presentMessage(m, externalId));
     },
+    async attachments(params = {}) {
+      await ensureLoggedIn();
+      await ensureOwnProfileName();
+      const raw = String(params?.conversationId ?? params?.externalId ?? "");
+      const externalId = raw.includes(":") ? raw.slice(raw.indexOf(":") + 1) : raw;
+      const hidden = hiddenByConv.get(externalId);
+      const list = (messagesByConv.get(externalId) ?? [])
+        .filter((m) => !hidden?.has(m.id))
+        .map((m) => presentMessage(m, externalId));
+      return paginateAttachments(list, params ?? {});
+    },
     async getMedia(id) {
       const cached = readCachedMedia(id);
       if (cached) return cached;
@@ -1285,6 +1479,7 @@ const server = createBridgeServer({
         ...(styledEdit.textStyles.length ? { textStyle: styledEdit.textStyles } : {}),
         editTimestamp: rec.signalTs,
       });
+      msg.editHistory = appendedEditHistory(msg, text, Date.now());
       msg.text = text;
       msg.edited = true;
       broadcast("message.updated", { conversationId: msg.conversationId, message: msg });

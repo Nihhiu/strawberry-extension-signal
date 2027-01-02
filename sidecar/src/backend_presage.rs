@@ -116,7 +116,7 @@ use crate::backend::{
 };
 use crate::normalize::{
     display_name_of, normalize_envelope, now_ms, receipt_of, sync_receipts_of, typing_of, Receipt,
-    PROVIDER_ID,
+    TypingTracker, PROVIDER_ID,
 };
 use crate::server::{cache_media, BridgeSink};
 use crate::store::{PresentOpts, Store as BridgeStore};
@@ -1106,6 +1106,7 @@ struct State {
     link_error: Option<String>,
     receive_ready: bool,
     avatar_task_running: bool,
+    typing_tracker: TypingTracker,
 }
 
 impl Default for State {
@@ -1128,6 +1129,7 @@ impl Default for State {
             link_error: None,
             receive_ready: false,
             avatar_task_running: false,
+            typing_tracker: TypingTracker::default(),
         }
     }
 }
@@ -1638,6 +1640,16 @@ impl Inner {
                     fields.push(("authorName".to_string(), Value::String(author_name)));
                 }
             }
+            // SIGNAL1: registar/limpar o START para a próxima mensagem real
+            // do mesmo autor/conversa sintetizar typing:false (uma vez).
+            let author_key = typing
+                .author_id
+                .clone()
+                .unwrap_or_else(|| typing.external_id.clone());
+            self.with_state(|s| {
+                s.typing_tracker
+                    .record(&typing.external_id, &author_key, typing.typing, now_ms())
+            });
             sink.broadcast_typed("typing", fields);
             return;
         }
@@ -1750,6 +1762,51 @@ impl Inner {
                 } else {
                     changed = true;
                     let value = present(&store, &outcome.message);
+                    // SIGNAL1: aplicar uma mensagem inbound do mesmo
+                    // autor/conversa encerra um typing registado. Ordem:
+                    // typing:false ANTES de message.created/message.updated,
+                    // para a app não mostrar a mensagem com o indicador ainda
+                    // activo. Sem START recente/não expirado,
+                    // take_stop_if_active devolve false (sem STOP espúrio) e
+                    // o registo consome-se uma só vez.
+                    if !norm.is_outgoing {
+                        let aliases = store.aliases_map();
+                        let raw_author = norm
+                            .author_id
+                            .clone()
+                            .or_else(|| norm.author_number.clone());
+                        let author_key = raw_author
+                            .as_ref()
+                            .map(|a| aliases.get(a).cloned().unwrap_or_else(|| a.clone()))
+                            .unwrap_or_else(|| norm.external_id.clone());
+                        let should_stop = self.with_state(|s| {
+                            s.typing_tracker.take_stop_if_active(
+                                &norm.external_id,
+                                &author_key,
+                                now_ms(),
+                            )
+                        });
+                        if should_stop {
+                            let mut stop_fields = vec![
+                                (
+                                    "conversationId".to_string(),
+                                    Value::String(outcome.message.conversation_id.clone()),
+                                ),
+                                ("typing".to_string(), Value::Bool(false)),
+                                (
+                                    "authorId".to_string(),
+                                    Value::String(author_key.clone()),
+                                ),
+                            ];
+                            if !outcome.message.author_name.is_empty() {
+                                stop_fields.push((
+                                    "authorName".to_string(),
+                                    Value::String(outcome.message.author_name.clone()),
+                                ));
+                            }
+                            broadcasts.push(("typing", stop_fields));
+                        }
+                    }
                     if outcome.existed {
                         broadcasts.push((
                             "message.updated",
@@ -3690,6 +3747,17 @@ mod tests {
         let info = typing_of(&env, None, None).expect("typing");
         assert!(info.typing);
         assert_eq!(info.external_id, "11111111-2222-3333-4444-555555555555");
+
+        // SIGNAL1: o START sintetizado acima fica registado no tracker e a
+        // primeira mensagem real do mesmo autor/conversa consome-o uma vez.
+        let mut tracker = TypingTracker::default();
+        let author_key = info
+            .author_id
+            .clone()
+            .unwrap_or_else(|| info.external_id.clone());
+        tracker.record(&info.external_id, &author_key, info.typing, 1_000);
+        assert!(tracker.take_stop_if_active(&info.external_id, &author_key, 2_000));
+        assert!(!tracker.take_stop_if_active(&info.external_id, &author_key, 2_001));
 
         let receipt = base_content(
             ContentBody::ReceiptMessage(ReceiptMessage {

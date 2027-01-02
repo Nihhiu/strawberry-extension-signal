@@ -35,8 +35,8 @@ use crate::backend::{
 };
 use crate::format::markers_to_signal_styles;
 use crate::normalize::{
-    build_message, field, field_string, js_string, now_ms, truthy, BuildMessageInput,
-    NormalizedEnvelope, CAPABILITIES, PROVIDER_ID,
+    appended_edit_history, build_message, field, field_string, js_string, now_ms, truthy,
+    BuildMessageInput, NormalizedEnvelope, CAPABILITIES, PROVIDER_ID,
 };
 use crate::store::{FindRecordQuery, PresentOpts, RecordHit, Store};
 
@@ -121,6 +121,159 @@ pub fn paginate_messages(list: Vec<Value>, params: &Value) -> BridgeResult<Value
         }
     }
     page.insert("total".to_string(), Value::from(list.len()));
+    Ok(Value::Object(page))
+}
+
+/// Categorias de apresentação (D3.5), espelho de `attachmentCategory`
+/// (`people.ts`): sticker manda primeiro, depois image, video, audio
+/// (`voice` conta como audio), e o resto é `file`.
+fn attachment_category(att: &Value) -> &'static str {
+    let kind = att.get("kind").and_then(Value::as_str);
+    let mime = att.get("mimeType").and_then(Value::as_str);
+    if kind == Some("sticker") {
+        return "sticker";
+    }
+    if kind == Some("image") || mime.is_some_and(|m| m.starts_with("image/")) {
+        return "image";
+    }
+    if kind == Some("video") || mime.is_some_and(|m| m.starts_with("video/")) {
+        return "video";
+    }
+    if kind == Some("audio") || kind == Some("voice") || mime.is_some_and(|m| m.starts_with("audio/"))
+    {
+        return "audio";
+    }
+    "file"
+}
+
+/// Allowlist D3.6 por anexo: só estes campos saem, e só quando presentes.
+const ATTACHMENT_ALLOWLIST: [&str; 8] = [
+    "name",
+    "kind",
+    "mimeType",
+    "url",
+    "sizeBytes",
+    "meta",
+    "waveform",
+    "durationMs",
+];
+
+fn sanitized_attachment(att: &Value) -> Value {
+    let mut obj = Map::new();
+    for key in ATTACHMENT_ALLOWLIST {
+        if let Some(v) = field(att, key) {
+            obj.insert(key.to_string(), v.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
+/// `list` é um Message[] ascendente já apresentado (o mesmo de
+/// `paginate_messages`). Devolve sempre uma página `{entries, hasMore,
+/// nextCursor?, total}` (D3): ordem mais-recente→mais-antiga, anexos da
+/// mesma mensagem contíguos em ordem original, `limit` conta ENTRADAS
+/// pós-filtro `kind` e uma mensagem nunca é cortada entre páginas (a 1.ª
+/// mensagem da página pode exceder o `limit` inteira). `nextCursor` é o
+/// `messageId` da última mensagem incluída; `before` continua
+/// estritamente antes dela (cursor inexistente→410, `limit` inválido→400
+/// via `parse_message_limit`, `kind` inválido→400). Mensagens apagadas e
+/// sem anexos (pós-filtro) ficam de fora; `total` conta as entradas
+/// elegíveis pós-filtro de toda a conversa.
+pub fn paginate_attachments(list: Vec<Value>, params: &Value) -> BridgeResult<Value> {
+    let limit = parse_message_limit(field(params, "limit"))?;
+    let kind_filter: Option<String> = match field(params, "kind") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().unwrap_or("");
+            if !matches!(s, "image" | "video" | "audio" | "sticker" | "file") {
+                return Err(BridgeError::new("kind inválido", 400));
+            }
+            Some(s.to_string())
+        }
+    };
+
+    // Grupos [messageId, entradas] das mensagens elegíveis, em ordem
+    // ascendente; a página consome-os ao contrário.
+    let build_groups = |msgs: &[Value]| -> Vec<(String, Vec<Value>)> {
+        let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+        for m in msgs {
+            if m.get("deleted").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(message_id) = m.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(atts) = m.get("attachments").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut entries: Vec<Value> = Vec::new();
+            for att in atts {
+                if !att.is_object() {
+                    continue;
+                }
+                if let Some(kind) = &kind_filter {
+                    if attachment_category(att) != kind.as_str() {
+                        continue;
+                    }
+                }
+                let mut entry = Map::new();
+                entry.insert(
+                    "messageId".to_string(),
+                    Value::String(message_id.to_string()),
+                );
+                if let Some(ts) = field(m, "ts").filter(|v| v.is_number()).or_else(|| {
+                    field(m, "sentAt").filter(|v| v.is_number())
+                }) {
+                    entry.insert("ts".to_string(), ts.clone());
+                }
+                entry.insert("attachment".to_string(), sanitized_attachment(att));
+                entries.push(Value::Object(entry));
+            }
+            if !entries.is_empty() {
+                groups.push((message_id.to_string(), entries));
+            }
+        }
+        groups
+    };
+
+    let total: usize = build_groups(&list).iter().map(|g| g.1.len()).sum();
+
+    let mut end = list.len();
+    if let Some(before) = field_string(params, "before") {
+        if !before.is_empty() {
+            let idx = list
+                .iter()
+                .position(|m| m.get("id").and_then(Value::as_str) == Some(before.as_str()));
+            match idx {
+                Some(i) => end = i,
+                None => return Err(BridgeError::new("cursor inválido", 410)),
+            }
+        }
+    }
+
+    let mut groups = build_groups(&list[..end]);
+    groups.reverse();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut last_included: Option<String> = None;
+    let mut has_more = false;
+    for (message_id, group_entries) in groups {
+        if !entries.is_empty() && entries.len() + group_entries.len() > limit {
+            has_more = true;
+            break;
+        }
+        entries.extend(group_entries);
+        last_included = Some(message_id);
+    }
+
+    let mut page = Map::new();
+    page.insert("entries".to_string(), Value::Array(entries));
+    page.insert("hasMore".to_string(), Value::Bool(has_more));
+    if has_more {
+        if let Some(id) = last_included {
+            page.insert("nextCursor".to_string(), Value::String(id));
+        }
+    }
+    page.insert("total".to_string(), Value::from(total));
     Ok(Value::Object(page))
 }
 
@@ -515,7 +668,10 @@ impl<B: SignalBackend> App<B> {
     }
 
     pub fn capabilities_payload(&self) -> Value {
-        let mut features: Vec<Value> = vec![Value::String("messages.page".to_string())];
+        let mut features: Vec<Value> = vec![
+            Value::String("messages.page".to_string()),
+            Value::String("attachments.page".to_string()),
+        ];
         if self.backend.supports_media_file() {
             features.push(Value::String("media.file".to_string()));
         }
@@ -643,6 +799,19 @@ impl<B: SignalBackend> App<B> {
                     .and_then(|v| v.as_array().cloned())
                     .unwrap_or_default();
                 paginate_messages(list, params)
+            }
+            "attachments" => {
+                let conversation_id = field_string(params, "conversationId").unwrap_or_default();
+                let opts = self.present_opts();
+                let messages = {
+                    let store = self.store.lock().await;
+                    store.messages_list(&conversation_id, &opts)
+                };
+                let list = serde_json::to_value(&messages)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                paginate_attachments(list, params)
             }
             "send" => self.handle_send(params).await,
             "edit" => {
@@ -926,6 +1095,7 @@ impl<B: SignalBackend> App<B> {
             platform_name: crate::normalize::PLATFORM_NAME.to_string(),
             status: Some("sent".to_string()),
             edited: false,
+            edit_history: None,
             deleted: false,
             reply_to: reply_to_value,
             reactions: None,
@@ -993,6 +1163,18 @@ impl<B: SignalBackend> App<B> {
             let msg = store
                 .get_message_mut(&rec.external_id, &target_id)
                 .ok_or_else(|| BridgeError::new("mensagem desconhecida nesta sessão", 404))?;
+            // SIGNAL2: snapshot da versão anterior + nova ANTES de sobrescrever.
+            let edit_ts = now_ms();
+            let old_text = msg.text.clone();
+            let old_at = msg.ts.unwrap_or(edit_ts);
+            let history = appended_edit_history(
+                msg.edit_history.as_deref(),
+                &old_text,
+                old_at,
+                &text,
+                edit_ts,
+            );
+            msg.edit_history = Some(history);
             msg.text = text;
             msg.edited = Some(true);
             msg.clone()
@@ -1191,12 +1373,13 @@ impl<B: SignalBackend> App<B> {
     }
 
     async fn handle_read(&self, params: &Value) -> BridgeResult<()> {
-        let (external_id, is_group, groups) = {
+        let (external_id, is_group, groups, message_ids) = {
             let store = self.store.lock().await;
             let external_id = Self::resolve_external_for_fire_and_forget(&store, params)?;
             let is_group = store.is_group_external(&external_id);
             let my_number = self.backend.my_number();
             let mut groups: Vec<ReadGroup> = Vec::new();
+            let mut message_ids: Vec<String> = Vec::new();
             let ids: Vec<Value> = field(params, "messageIds")
                 .and_then(Value::as_array)
                 .cloned()
@@ -1205,6 +1388,9 @@ impl<B: SignalBackend> App<B> {
                 let Some(id) = js_string(raw_id) else {
                     continue;
                 };
+                if !message_ids.contains(&id) {
+                    message_ids.push(id.clone());
+                }
                 let rec = store.record_raw(&id);
                 let ts = rec
                     .as_ref()
@@ -1237,7 +1423,7 @@ impl<B: SignalBackend> App<B> {
                     }),
                 }
             }
-            (external_id, is_group, groups)
+            (external_id, is_group, groups, message_ids)
         };
         let _ = (external_id, is_group);
         if !self.backend.is_logged_in() {
@@ -1245,6 +1431,27 @@ impl<B: SignalBackend> App<B> {
         }
         if let Err(err) = self.backend.read_receipts(groups).await {
             eprintln!("[signal] sendReceipt falhou: {err}");
+            return Ok(());
+        }
+        // Backend accepted the receipts: keep the local store coherent.
+        // Decrement unread per resolved incoming message (deduped,
+        // floor 0, exactly once via the read transition), persist and
+        // tell the app which conversations changed.
+        let touched = {
+            let mut store = self.store.lock().await;
+            store.mark_incoming_messages_read(&message_ids)
+        };
+        if !touched.is_empty() {
+            self.schedule_save().await;
+            for ext in touched {
+                self.broadcast_typed(
+                    "conversation.updated",
+                    vec![(
+                        "conversationId".to_string(),
+                        Value::String(format!("{PROVIDER_ID}:{ext}")),
+                    )],
+                );
+            }
         }
         Ok(())
     }
@@ -1409,6 +1616,29 @@ async fn messages_handler<B: SignalBackend>(
         params.insert("before".to_string(), Value::String(before.clone()));
     }
     dispatch_response(&app, "messages", &Value::Object(params)).await
+}
+
+async fn attachments_handler<B: SignalBackend>(
+    State(app): State<Arc<App<B>>>,
+    headers: HeaderMap,
+    AxumPath(external_id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !app.authorized(&headers) {
+        return unauthorized_response();
+    }
+    let mut params = Map::new();
+    params.insert("conversationId".to_string(), Value::String(external_id));
+    if let Some(limit) = query.get("limit") {
+        params.insert("limit".to_string(), Value::String(limit.clone()));
+    }
+    if let Some(before) = query.get("before") {
+        params.insert("before".to_string(), Value::String(before.clone()));
+    }
+    if let Some(kind) = query.get("kind") {
+        params.insert("kind".to_string(), Value::String(kind.clone()));
+    }
+    dispatch_response(&app, "attachments", &Value::Object(params)).await
 }
 
 async fn search_handler<B: SignalBackend>(
@@ -1625,6 +1855,10 @@ pub async fn run_http<B: SignalBackend + 'static>(
         .route("/capabilities", get(capabilities_handler::<B>))
         .route("/conversations", get(conversations_handler::<B>))
         .route("/conversations/:id/messages", get(messages_handler::<B>))
+        .route(
+            "/conversations/:id/attachments",
+            get(attachments_handler::<B>),
+        )
         .route(
             "/conversations/:id/messages/search",
             get(search_handler::<B>),
@@ -1921,6 +2155,7 @@ mod tests {
                 platform_name: "Signal".into(),
                 status: Some(if side == "out" { "sent" } else { "received" }.into()),
                 edited: false,
+                edit_history: None,
                 deleted: false,
                 reply_to: None,
                 reactions: None,
@@ -1982,6 +2217,408 @@ mod tests {
                 .status,
             400
         );
+    }
+
+    fn att_page_fixture() -> Vec<Value> {
+        vec![
+            json!({
+                "id": "ext:100", "ts": 100, "text": "segredo-1",
+                "editHistory": [{"text": "antes", "at": 100}],
+                "attachments": [{
+                    "name": "img1.png", "kind": "image", "mimeType": "image/png",
+                    "url": "/media/img1", "sizeBytes": 11, "meta": "PNG · 1 KB",
+                    "id": "att-img1", "width": 8, "height": 6,
+                    "dataBase64": "AAAA", "text": "junk no anexo",
+                    "editHistory": [{"text": "x", "at": 1}]
+                }]
+            }),
+            json!({
+                "id": "ext:200", "ts": 200, "text": "[mensagem apagada]",
+                "deleted": true,
+                "attachments": [{
+                    "name": "apagado.png", "kind": "image", "mimeType": "image/png",
+                    "url": "/media/apagado"
+                }]
+            }),
+            json!({"id": "ext:300", "ts": 300, "text": "sem anexos"}),
+            json!({
+                "id": "ext:400", "ts": 400, "text": "segredo-4",
+                "attachments": [
+                    {
+                        "name": "stk.webp", "kind": "sticker", "mimeType": "image/webp",
+                        "url": "/media/stk", "sizeBytes": 22, "meta": "WEBP",
+                        "waveform": [0.1, 0.2], "durationMs": 77,
+                        "dataBase64": "BBBB", "id": "att-stk"
+                    },
+                    {
+                        "name": "img2.png", "kind": "image", "mimeType": "image/png",
+                        "url": "/media/img2", "sizeBytes": 33, "meta": "PNG"
+                    },
+                    {
+                        "name": "voz.ogg", "kind": "voice", "mimeType": "audio/ogg",
+                        "url": "/media/voz", "sizeBytes": 44, "meta": "OGG",
+                        "durationMs": 1234, "waveform": [0.9]
+                    }
+                ]
+            }),
+            json!({
+                "id": "ext:500", "ts": 500, "text": "segredo-5",
+                "attachments": [
+                    {
+                        "name": "vid1.mp4", "kind": "video", "mimeType": "video/mp4",
+                        "url": "/media/vid1", "sizeBytes": 55, "meta": "MP4"
+                    },
+                    {
+                        "name": "file1.pdf", "kind": "file",
+                        "mimeType": "application/pdf", "url": "/media/file1",
+                        "sizeBytes": 66, "meta": "PDF"
+                    },
+                    {
+                        "name": "img3.jpg", "mimeType": "image/jpeg",
+                        "url": "/media/img3", "sizeBytes": 77, "meta": "JPG"
+                    }
+                ]
+            }),
+        ]
+    }
+
+    fn attachment_entry_names(page: &Value) -> Vec<String> {
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| e["attachment"]["name"].as_str().expect("name").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn attachments_pagination_entries_never_cuts_message() {
+        let all_names = [
+            "vid1.mp4", "file1.pdf", "img3.jpg", "stk.webp", "img2.png", "voz.ogg", "img1.png",
+        ];
+        // Default limit (50): tudo, mais-recente→mais-antiga, ordem original
+        // dentro de cada mensagem; apagada/sem-anexos fora.
+        let page = paginate_attachments(att_page_fixture(), &json!({})).unwrap();
+        assert_eq!(attachment_entry_names(&page), all_names);
+        assert_eq!(page["total"], 7);
+        assert_eq!(page["hasMore"], false);
+        assert!(page.get("nextCursor").is_none());
+        let ids: Vec<&str> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["messageId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["ext:500", "ext:500", "ext:500", "ext:400", "ext:400", "ext:400", "ext:100"]
+        );
+        assert_eq!(page["entries"][0]["ts"], 500);
+        assert_eq!(page["entries"][6]["ts"], 100);
+
+        // limit conta ENTRADAS: 4 cabe a msg de 3 mas a seguinte (3) excede
+        // → página para antes dela (mensagem nunca cortada).
+        let p1 = paginate_attachments(att_page_fixture(), &json!({"limit": 4})).unwrap();
+        assert_eq!(attachment_entry_names(&p1), ["vid1.mp4", "file1.pdf", "img3.jpg"]);
+        assert_eq!(p1["hasMore"], true);
+        assert_eq!(p1["nextCursor"], "ext:500");
+        assert_eq!(p1["total"], 7);
+        let p2 = paginate_attachments(
+            att_page_fixture(),
+            &json!({"limit": 4, "before": "ext:500"}),
+        )
+        .unwrap();
+        assert_eq!(
+            attachment_entry_names(&p2),
+            ["stk.webp", "img2.png", "voz.ogg", "img1.png"]
+        );
+        assert_eq!(p2["hasMore"], false);
+        assert!(p2.get("nextCursor").is_none());
+
+        // 1.ª mensagem da página pode exceder o limit inteira: cadeia com
+        // limit=2 devolve cada mensagem inteira, sem repetir nem saltar.
+        let mut chained: Vec<String> = Vec::new();
+        let c1 = paginate_attachments(att_page_fixture(), &json!({"limit": 2})).unwrap();
+        assert_eq!(attachment_entry_names(&c1), ["vid1.mp4", "file1.pdf", "img3.jpg"]);
+        assert_eq!(c1["nextCursor"], "ext:500");
+        chained.extend(attachment_entry_names(&c1));
+        let c2 = paginate_attachments(
+            att_page_fixture(),
+            &json!({"limit": 2, "before": c1["nextCursor"].clone()}),
+        )
+        .unwrap();
+        assert_eq!(attachment_entry_names(&c2), ["stk.webp", "img2.png", "voz.ogg"]);
+        assert_eq!(c2["nextCursor"], "ext:400");
+        chained.extend(attachment_entry_names(&c2));
+        let c3 = paginate_attachments(
+            att_page_fixture(),
+            &json!({"limit": 2, "before": c2["nextCursor"].clone()}),
+        )
+        .unwrap();
+        assert_eq!(attachment_entry_names(&c3), ["img1.png"]);
+        assert_eq!(c3["hasMore"], false);
+        chained.extend(attachment_entry_names(&c3));
+        assert_eq!(chained, all_names);
+        let unique: std::collections::HashSet<&String> = chained.iter().collect();
+        assert_eq!(unique.len(), chained.len(), "sem repetir entradas");
+
+        // limit exato no fim de uma mensagem: hasMore continua true.
+        let exact = paginate_attachments(att_page_fixture(), &json!({"limit": 3})).unwrap();
+        assert_eq!(exact["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(exact["hasMore"], true);
+        assert_eq!(exact["nextCursor"], "ext:500");
+
+        // before exclui o cursor e continua estritamente antes (inclui
+        // cursor de mensagem sem anexos, que existe na lista).
+        let before = paginate_attachments(att_page_fixture(), &json!({"before": "ext:400"})).unwrap();
+        assert_eq!(attachment_entry_names(&before), ["img1.png"]);
+        let before_no_att = paginate_attachments(att_page_fixture(), &json!({"before": "ext:300"})).unwrap();
+        assert_eq!(attachment_entry_names(&before_no_att), ["img1.png"]);
+
+        // Lista vazia: página vazia honesta; cursor sobre ela → 410.
+        let empty = paginate_attachments(vec![], &json!({})).unwrap();
+        assert_eq!(empty["entries"], json!([]));
+        assert_eq!(empty["hasMore"], false);
+        assert_eq!(empty["total"], 0);
+        assert!(empty.get("nextCursor").is_none());
+        assert_eq!(
+            paginate_attachments(vec![], &json!({"before": "ext:1"}))
+                .unwrap_err()
+                .status,
+            410
+        );
+    }
+
+    #[test]
+    fn attachments_kind_filter_allowlist_and_errors() {
+        // kind=image: categoria pelo mime quando kind falta (img3), sticker
+        // webp NÃO entra (precedência sticker→image).
+        let images = paginate_attachments(att_page_fixture(), &json!({"kind": "image"})).unwrap();
+        assert_eq!(attachment_entry_names(&images), ["img3.jpg", "img2.png", "img1.png"]);
+        assert_eq!(images["total"], 3);
+        // Campos ausentes são omitidos: img3 não tem kind na fonte.
+        assert!(images["entries"][0]["attachment"].get("kind").is_none());
+
+        let sticker = paginate_attachments(att_page_fixture(), &json!({"kind": "sticker"})).unwrap();
+        assert_eq!(attachment_entry_names(&sticker), ["stk.webp"]);
+        assert_eq!(sticker["entries"][0]["attachment"]["waveform"], json!([0.1, 0.2]));
+        assert_eq!(sticker["entries"][0]["attachment"]["durationMs"], 77);
+
+        // voice conta como audio.
+        let audio = paginate_attachments(att_page_fixture(), &json!({"kind": "audio"})).unwrap();
+        assert_eq!(attachment_entry_names(&audio), ["voz.ogg"]);
+        assert_eq!(audio["entries"][0]["attachment"]["durationMs"], 1234);
+
+        let video = paginate_attachments(att_page_fixture(), &json!({"kind": "video"})).unwrap();
+        assert_eq!(attachment_entry_names(&video), ["vid1.mp4"]);
+        let file = paginate_attachments(att_page_fixture(), &json!({"kind": "file"})).unwrap();
+        assert_eq!(attachment_entry_names(&file), ["file1.pdf"]);
+
+        // Paginação com filtro: limit=1 encadeia por mensagem filtrada.
+        let f1 = paginate_attachments(
+            att_page_fixture(),
+            &json!({"kind": "image", "limit": 1}),
+        )
+        .unwrap();
+        assert_eq!(attachment_entry_names(&f1), ["img3.jpg"]);
+        assert_eq!(f1["nextCursor"], "ext:500");
+        let f2 = paginate_attachments(
+            att_page_fixture(),
+            &json!({"kind": "image", "limit": 1, "before": "ext:500"}),
+        )
+        .unwrap();
+        assert_eq!(attachment_entry_names(&f2), ["img2.png"]);
+        assert_eq!(f2["nextCursor"], "ext:400");
+        let f3 = paginate_attachments(
+            att_page_fixture(),
+            &json!({"kind": "image", "limit": 1, "before": "ext:400"}),
+        )
+        .unwrap();
+        assert_eq!(attachment_entry_names(&f3), ["img1.png"]);
+        assert_eq!(f3["hasMore"], false);
+
+        // Allowlist: entrada só {messageId, ts, attachment}; anexo só com os
+        // 8 campos permitidos presentes — nunca text/editHistory/dataBase64
+        // nem id/width/height, nem texto da mensagem.
+        let allowed = [
+            "name", "kind", "mimeType", "url", "sizeBytes", "meta", "waveform", "durationMs",
+        ];
+        let page = paginate_attachments(att_page_fixture(), &json!({})).unwrap();
+        for entry in page["entries"].as_array().unwrap() {
+            let ekeys: Vec<&String> = entry.as_object().unwrap().keys().collect();
+            assert_eq!(ekeys.len(), 3, "entrada: {ekeys:?}");
+            assert!(entry.get("text").is_none() && entry.get("editHistory").is_none());
+            let att = entry["attachment"].as_object().unwrap();
+            for k in att.keys() {
+                assert!(allowed.contains(&k.as_str()), "campo fora da allowlist: {k}");
+                assert!(!matches!(k.as_str(), "text" | "editHistory" | "dataBase64"));
+            }
+        }
+        let img1 = &page["entries"][6]["attachment"];
+        let mut img1_keys: Vec<&str> = img1.as_object().unwrap().keys().map(String::as_str).collect();
+        img1_keys.sort();
+        assert_eq!(
+            img1_keys,
+            ["kind", "meta", "mimeType", "name", "sizeBytes", "url"]
+        );
+
+        // Erros: kind inválido→400, limit inválido→400, cursor→410.
+        for params in [
+            json!({"kind": "bogus"}),
+            json!({"kind": ""}),
+            json!({"kind": 123}),
+            json!({"limit": 0}),
+            json!({"limit": "abc"}),
+            json!({"limit": 1.5}),
+        ] {
+            assert_eq!(
+                paginate_attachments(att_page_fixture(), &params)
+                    .unwrap_err()
+                    .status,
+                400,
+                "{params}"
+            );
+        }
+        let err = paginate_attachments(att_page_fixture(), &json!({"before": "ext:nope"})).unwrap_err();
+        assert_eq!(err.status, 410);
+        assert!(err.message.contains("cursor inválido"), "{}", err.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dispatch_attachments_presented_feature_and_hidden() {
+        let dir = temp_session("attachments-dispatch");
+        let mut store = Store::load(dir.clone());
+        let seed = |store: &mut Store, id: &str, ts: i64, text: &str, atts: Option<Vec<Value>>| {
+            store.apply_stored_message(
+                "ext1",
+                "Ana Martins",
+                false,
+                Some("ext1".into()),
+                Some("ext1".into()),
+                build_message(BuildMessageInput {
+                    id: id.into(),
+                    conversation_id: "com.strawberry.signal:ext1".into(),
+                    side: "in".into(),
+                    author_name: "Ana Martins".into(),
+                    text: text.into(),
+                    ts: Some(ts),
+                    platform_name: "Signal".into(),
+                    status: Some("received".into()),
+                    edited: false,
+                    edit_history: None,
+                    deleted: false,
+                    reply_to: None,
+                    reactions: None,
+                    attachments: atts,
+                }),
+            );
+        };
+        seed(
+            &mut store,
+            "ext1:1000",
+            1000,
+            "com imagem",
+            Some(vec![json!({
+                "name": "foto.png", "kind": "image", "mimeType": "image/png",
+                "url": "/media/foto", "sizeBytes": 10, "width": 8, "id": "att-foto"
+            })]),
+        );
+        seed(
+            &mut store,
+            "ext1:2000",
+            2000,
+            "vídeo e ficheiro",
+            Some(vec![
+                json!({
+                    "name": "clip.mp4", "kind": "video", "mimeType": "video/mp4",
+                    "url": "/media/clip", "sizeBytes": 20
+                }),
+                json!({
+                    "name": "doc.pdf", "kind": "file",
+                    "mimeType": "application/pdf", "url": "/media/doc", "sizeBytes": 30
+                }),
+            ]),
+        );
+        seed(&mut store, "ext1:3000", 3000, "sem anexos", None);
+        let app = Arc::new(App::new(
+            store,
+            FakeBackend::new(true),
+            dir.clone(),
+            None,
+            MEDIA_INLINE_MAX_DEFAULT_BYTES,
+        ));
+
+        // Feature anunciada, protocolo intocado.
+        let caps = app.dispatch("capabilities", &json!({})).await.unwrap();
+        assert_eq!(caps["protocol"], "bridge/1.7");
+        assert!(caps["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "attachments.page"));
+
+        // limit=2 por entradas: a msg de 2 sai inteira, hasMore pelo
+        // anexo mais antigo; URLs/visibilidade vêm do pipeline de mensagens.
+        let page = app
+            .dispatch(
+                "attachments",
+                &json!({"conversationId": "ext1", "limit": 2}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attachment_entry_names(&page), ["clip.mp4", "doc.pdf"]);
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["nextCursor"], "ext1:2000");
+        assert_eq!(page["entries"][0]["attachment"]["url"], "/media/clip");
+        assert!(page["entries"][0]["attachment"].get("id").is_none());
+        assert!(page["entries"][0]["attachment"].get("dataBase64").is_none());
+        let rest = app
+            .dispatch(
+                "attachments",
+                &json!({"conversationId": "ext1", "before": "ext1:2000"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attachment_entry_names(&rest), ["foto.png"]);
+        assert_eq!(rest["hasMore"], false);
+
+        assert_eq!(
+            app.dispatch(
+                "attachments",
+                &json!({"conversationId": "ext1", "kind": "bogus"})
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            app.dispatch(
+                "attachments",
+                &json!({"conversationId": "ext1", "before": "ext1:9999"})
+            )
+            .await
+            .unwrap_err()
+            .status,
+            410
+        );
+
+        // Ocultar (hide) tira a mensagem também dos anexos, como em messages.
+        app.dispatch(
+            "hide",
+            &json!({"conversationId": "ext1", "messageId": "ext1:2000"}),
+        )
+        .await
+        .unwrap();
+        let after_hide = app
+            .dispatch(
+                "attachments",
+                &json!({"conversationId": "ext1", "limit": 200}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attachment_entry_names(&after_hide), ["foto.png"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2237,6 +2874,16 @@ mod tests {
             .unwrap();
         assert_eq!(edited["text"], "**editado** aqui");
         assert_eq!(edited["edited"], true);
+        // SIGNAL2: edição própria guarda snapshot anterior + nova no wire.
+        let hist = edited["editHistory"].as_array().expect("editHistory no wire");
+        assert_eq!(hist.len(), 2, "histórico: versão anterior + atual");
+        assert_eq!(hist[0]["text"], "minha");
+        assert_eq!(hist[0]["at"], 2000, "at da versão antiga = ts original");
+        assert_eq!(hist[1]["text"], "**editado** aqui");
+        assert!(
+            hist[1]["at"].as_i64().is_some_and(|at| at > 2000),
+            "at da nova versão = hora da edição: {hist:?}"
+        );
         let calls = app.backend().calls_snapshot();
         assert!(
             calls.iter().any(|c| c.contains("edit ext=ext1")),
@@ -2432,6 +3079,7 @@ mod tests {
                 platform_name: "Signal".into(),
                 status: Some("received".into()),
                 edited: false,
+                edit_history: None,
                 deleted: false,
                 reply_to: None,
                 reactions: None,

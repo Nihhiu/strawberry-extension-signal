@@ -21,9 +21,9 @@ use serde_json::{Map, Value};
 use crate::backend::{BridgeError, BridgeResult, MediaContext};
 use crate::normalize::Receipt;
 use crate::normalize::{
-    build_conversation, contact_id_of, contact_name, display_name_of, field_string, is_self_id,
-    js_string, now_ms, Conversation, ConversationInput, ConversationMember, Message, NormalizeOpts,
-    NormalizedEnvelope, PLATFORM_NAME, PROVIDER_ID,
+    appended_edit_history, build_conversation, contact_id_of, contact_name, display_name_of,
+    field_string, is_self_id, js_string, now_ms, Conversation, ConversationInput,
+    ConversationMember, Message, NormalizeOpts, NormalizedEnvelope, PLATFORM_NAME, PROVIDER_ID,
 };
 
 pub const MAX_MESSAGES_PER_CONV: usize = 100;
@@ -644,6 +644,18 @@ impl Store {
         if merged.edited != Some(true) {
             merged.edited = existing.edited;
         }
+        // SIGNAL2: re-sync/eco nunca apaga o histórico guardado; com histórico
+        // a mensagem conta como editada mesmo que o incoming não o diga.
+        let existing_has_history = existing
+            .edit_history
+            .as_ref()
+            .is_some_and(|h| !h.is_empty());
+        if existing_has_history {
+            merged.edited = Some(true);
+            if merged.edit_history.as_ref().is_none_or(|h| h.is_empty()) {
+                merged.edit_history = existing.edit_history.clone();
+            }
+        }
         if merged.deleted != Some(true) {
             merged.deleted = existing.deleted;
         }
@@ -850,6 +862,19 @@ impl Store {
             .expect("list")
             .get_mut(idx)
             .expect("message");
+        // SIGNAL2: snapshot ANTES de sobrescrever — o protocolo só traz o
+        // texto novo; o anterior só existe neste store local. Sem alvo local
+        // isto nem corre (location? acima) e não se inventa histórico.
+        let old_text = msg.text.clone();
+        let old_at = msg.ts.unwrap_or(edit.timestamp);
+        let history = appended_edit_history(
+            msg.edit_history.as_deref(),
+            &old_text,
+            old_at,
+            &edit.text,
+            edit.timestamp,
+        );
+        msg.edit_history = Some(history);
         msg.text = edit.text.clone();
         msg.edited = Some(true);
         if !edit.attachments.is_empty() {
@@ -860,18 +885,152 @@ impl Store {
         Some(out)
     }
 
+    /// Decrements `chats[ext].unread` by one, floored at 0. Caller is
+    /// responsible for the exactly-once guard (the read transition).
+    fn decrement_unread(&mut self, ext: &str) {
+        if let Some(chat) = self.chats.get_mut(ext) {
+            chat.unread = (chat.unread - 1).max(0);
+        }
+    }
+
+    /// Locates a stored message for `mark_incoming_messages_read`: by
+    /// record (bare or provider-prefixed id), then exact id anywhere,
+    /// then an incoming-only `:ts` suffix search (group sync receipts
+    /// carry the sender, not the group id, as source).
+    fn locate_message_for_read(&self, raw_id: &str) -> Option<(String, usize)> {
+        let stripped = raw_id
+            .strip_prefix(&format!("{PROVIDER_ID}:"))
+            .unwrap_or(raw_id);
+        for cand in [raw_id, stripped] {
+            if let Some(rec) = self.records.get(cand) {
+                if let Some(idx) = self
+                    .messages_by_conv
+                    .get(&rec.external_id)
+                    .and_then(|list| list.iter().position(|m| m.id == cand))
+                {
+                    return Some((rec.external_id.clone(), idx));
+                }
+            }
+        }
+        for cand in [raw_id, stripped] {
+            for (ext, list) in self.messages_by_conv.iter() {
+                if let Some(idx) = list.iter().position(|m| m.id == cand) {
+                    return Some((ext.clone(), idx));
+                }
+            }
+        }
+        let last = stripped.rsplit(':').next().unwrap_or("");
+        if last.is_empty() {
+            return None;
+        }
+        let suffix = format!(":{last}");
+        for (ext, list) in self.messages_by_conv.iter() {
+            if let Some(idx) = list
+                .iter()
+                .position(|m| m.side == "in" && m.id.ends_with(&suffix))
+            {
+                return Some((ext.clone(), idx));
+            }
+        }
+        None
+    }
+
+    /// Marks incoming messages (bridge ids, deduped here) as read and
+    /// decrements each affected chat's unread by one per message,
+    /// floor 0. Exactly once per message: the `read` status transition
+    /// is the guard, so re-applying the same ids is a no-op. Outgoing
+    /// and unknown ids are ignored. Returns the deduped external ids
+    /// of the chats touched (in first-touch order).
+    pub fn mark_incoming_messages_read(&mut self, message_ids: &[String]) -> Vec<String> {
+        let mut touched: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for raw_id in message_ids {
+            if raw_id.is_empty() || seen.iter().any(|s| s == raw_id) {
+                continue;
+            }
+            seen.push(raw_id.clone());
+            let Some((ext, idx)) = self.locate_message_for_read(raw_id) else {
+                continue;
+            };
+            let (side, already_read) = {
+                let Some(msg) = self
+                    .messages_by_conv
+                    .get(&ext)
+                    .and_then(|list| list.get(idx))
+                else {
+                    continue;
+                };
+                (
+                    msg.side.clone(),
+                    status_rank(msg.status.as_deref()) >= status_rank(Some("read")),
+                )
+            };
+            if side != "in" || already_read {
+                continue;
+            }
+            if let Some(msg) = self
+                .messages_by_conv
+                .get_mut(&ext)
+                .and_then(|list| list.get_mut(idx))
+            {
+                msg.status = Some("read".to_string());
+            }
+            self.decrement_unread(&ext);
+            if !touched.contains(&ext) {
+                touched.push(ext);
+            }
+        }
+        if !touched.is_empty() {
+            self.schedule_save();
+        }
+        touched
+    }
+
     /// Applies a receipt upgrade-only; returns the matched messages (already
     /// mutated) for broadcast, in receipt timestamp order.
+    ///
+    /// Outgoing messages keep the previous behaviour (status upgrade
+    /// only). A `read` receipt matching an incoming message (sync
+    /// `readMessages`/`viewedMessages`: read on another linked device)
+    /// transitions that message to `read` and decrements the chat's
+    /// unread by one, floor 0 — exactly once per message, guarded by
+    /// the status transition, so re-applying the same receipt does not
+    /// decrement again. Non-read receipts never touch incoming
+    /// messages.
     pub fn apply_status_receipt(&mut self, receipt: &Receipt) -> Vec<Message> {
         let mut updated = Vec::new();
+        let is_read = receipt.status == "read";
         for ts in &receipt.timestamps {
             let suffix = format!(":{ts}");
-            // Prefer the source conversation, then search all.
-            let mut location: Option<(String, usize)> =
-                receipt.source_id.as_deref().and_then(|src| {
-                    self.find_message_pos(src, &suffix)
-                        .map(|i| (src.to_string(), i))
-                });
+            // Prefer the source conversation (direct id, then its
+            // canonical alias, then alias keys pointing at it), then
+            // search all conversations.
+            let mut location: Option<(String, usize)> = None;
+            if let Some(src) = receipt.source_id.as_deref() {
+                let mut candidates: Vec<String> = vec![src.to_string()];
+                if let Some(canon) = self.alias_of(src) {
+                    if !candidates.contains(&canon) {
+                        candidates.push(canon);
+                    }
+                }
+                let reverse: Vec<String> = self
+                    .contact_aliases
+                    .iter()
+                    .filter(|(_, v)| *v == src)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for cand in reverse {
+                    if !candidates.contains(&cand) {
+                        candidates.push(cand);
+                    }
+                }
+                for cand in &candidates {
+                    if let Some(i) = self.find_message_pos(cand, &suffix) {
+                        location = Some((cand.clone(), i));
+                        break;
+                    }
+                }
+            }
             if location.is_none() {
                 for (ext, list) in self.messages_by_conv.iter() {
                     if let Some(idx) = list
@@ -883,20 +1042,68 @@ impl Store {
                     }
                 }
             }
+            if location.is_none() && is_read {
+                // Sync read of an incoming message whose source is the
+                // sender, not the conversation (groups): fall back to
+                // any incoming message with this timestamp.
+                for (ext, list) in self.messages_by_conv.iter() {
+                    if let Some(idx) = list
+                        .iter()
+                        .position(|m| m.side == "in" && m.id.ends_with(&suffix))
+                    {
+                        location = Some((ext.clone(), idx));
+                        break;
+                    }
+                }
+            }
             let Some((ext, idx)) = location else {
                 continue;
             };
+            let (side, prev_status) = {
+                let msg = self
+                    .messages_by_conv
+                    .get(&ext)
+                    .and_then(|list| list.get(idx))
+                    .expect("located message");
+                (msg.side.clone(), msg.status.clone())
+            };
+            if side == "in" {
+                if !is_read {
+                    // The source-scoped fast path mirrors findOutgoingByTs,
+                    // which only ever matches outgoing messages; sync
+                    // non-read receipts never mark incoming as read.
+                    continue;
+                }
+                if status_rank(prev_status.as_deref()) < status_rank(Some("read")) {
+                    if let Some(msg) = self
+                        .messages_by_conv
+                        .get_mut(&ext)
+                        .and_then(|list| list.get_mut(idx))
+                    {
+                        msg.status = Some("read".to_string());
+                    }
+                    self.decrement_unread(&ext);
+                }
+                // Incoming at_label ("· Signal") is left untouched:
+                // only the status (and the unread badge) changes.
+                if let Some(msg) = self
+                    .messages_by_conv
+                    .get(&ext)
+                    .and_then(|list| list.get(idx))
+                {
+                    updated.push(msg.clone());
+                }
+                continue;
+            }
+            if side != "out" {
+                continue;
+            }
             let msg = self
                 .messages_by_conv
                 .get_mut(&ext)
                 .expect("list")
                 .get_mut(idx)
                 .expect("message");
-            if msg.side != "out" {
-                // The source-scoped fast path mirrors findOutgoingByTs, which
-                // only ever matches outgoing messages.
-                continue;
-            }
             if status_rank(Some(&receipt.status)) > status_rank(msg.status.as_deref()) {
                 msg.status = Some(receipt.status.clone());
                 if let Some(pos) = msg.at_label.rfind(" · ") {
@@ -1362,6 +1569,7 @@ mod tests {
             platform_name: "Signal".to_string(),
             status: Some(status.to_string()),
             edited: false,
+            edit_history: None,
             deleted: false,
             reply_to: None,
             reactions: None,
@@ -1560,6 +1768,241 @@ mod tests {
         });
         let after2 = s.message_clone("ext1", "ext1:1000").unwrap();
         assert_eq!(after2.status.as_deref(), Some("read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unread_of(s: &Store, ext: &str) -> i64 {
+        s.chats.get(ext).map(|c| c.unread).unwrap_or(-1)
+    }
+
+    #[test]
+    fn sync_read_receipt_incoming_decrements_unread_once() {
+        let dir = temp_session("sync-read-once");
+        let mut s = Store::load(dir.clone());
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("ext1".into()),
+            Some("ext1".into()),
+            msg("ext1:1000", "ext1", "in", "primeira", "received"),
+        );
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("ext1".into()),
+            Some("ext1".into()),
+            msg("ext1:2000", "ext1", "in", "segunda", "received"),
+        );
+        assert_eq!(unread_of(&s, "ext1"), 2, "remember_chat conta as duas");
+
+        let receipt = Receipt {
+            status: "read".into(),
+            timestamps: vec![1000],
+            source_id: Some("ext1".into()),
+        };
+        let updated = s.apply_status_receipt(&receipt);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].status.as_deref(), Some("read"));
+        assert_eq!(unread_of(&s, "ext1"), 1, "baixa exatamente uma vez");
+        let stored = s.message_clone("ext1", "ext1:1000").unwrap();
+        assert_eq!(stored.status.as_deref(), Some("read"));
+        assert!(
+            stored.at_label.ends_with("· Signal"),
+            "at_label incoming não é reescrito: {}",
+            stored.at_label
+        );
+        assert!(s.dirty, "schedule_save após o decremento");
+
+        // Re-aplicação do mesmo recibo (re-sync) não decrementa outra vez.
+        s.apply_status_receipt(&receipt);
+        assert_eq!(unread_of(&s, "ext1"), 1, "reapply não duplica o decremento");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_read_receipt_incoming_unread_floor_zero() {
+        let dir = temp_session("sync-read-floor");
+        let mut s = Store::load(dir.clone());
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("ext1".into()),
+            Some("ext1".into()),
+            msg("ext1:1000", "ext1", "in", "só esta", "received"),
+        );
+        s.chats.get_mut("ext1").unwrap().unread = 0;
+        s.apply_status_receipt(&Receipt {
+            status: "read".into(),
+            timestamps: vec![1000],
+            source_id: Some("ext1".into()),
+        });
+        assert_eq!(unread_of(&s, "ext1"), 0, "floor 0, nunca negativo");
+        assert_eq!(
+            s.message_clone("ext1", "ext1:1000").unwrap().status.as_deref(),
+            Some("read")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_out_only_upgrades_status_unread_unchanged() {
+        let dir = temp_session("receipt-out-unchanged");
+        let mut s = Store::load(dir.clone());
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("ext1".into()),
+            Some("ext1".into()),
+            msg("ext1:1000", "ext1", "in", "incoming não lida", "received"),
+        );
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("+351910000099".into()),
+            Some("+351910000099".into()),
+            msg("ext1:2000", "ext1", "out", "a minha", "sent"),
+        );
+        assert_eq!(unread_of(&s, "ext1"), 1);
+        let updated = s.apply_status_receipt(&Receipt {
+            status: "read".into(),
+            timestamps: vec![2000],
+            source_id: Some("ext1".into()),
+        });
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].status.as_deref(), Some("read"));
+        assert!(updated[0].at_label.ends_with("· Seen"));
+        assert_eq!(unread_of(&s, "ext1"), 1, "recibo out não mexe no unread");
+        assert_eq!(
+            s.message_clone("ext1", "ext1:1000").unwrap().status.as_deref(),
+            Some("received"),
+            "incoming vizinha intacta"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_read_receipt_resolves_alias_and_group_fallback() {
+        let dir = temp_session("sync-read-alias");
+        let mut s = Store::load(dir.clone());
+        // DM guardada sob o número canónico; recibo sync só traz o uuid.
+        s.remember_contact(
+            &json!({"number": "+351910000001", "uuid": "uuid-ana", "name": "Ana Martins"}),
+        );
+        s.apply_stored_message(
+            "+351910000001",
+            "Ana Martins",
+            false,
+            Some("+351910000001".into()),
+            Some("+351910000001".into()),
+            msg("+351910000001:1000", "+351910000001", "in", "dm", "received"),
+        );
+        // Grupo: o sender do sync é um membro, não o id do grupo.
+        s.apply_stored_message(
+            "grp1",
+            "Equipa Signal",
+            true,
+            Some("+351910000001".into()),
+            Some("+351910000001".into()),
+            msg("grp1:3000", "grp1", "in", "no grupo", "received"),
+        );
+        assert_eq!(unread_of(&s, "+351910000001"), 1);
+        assert_eq!(unread_of(&s, "grp1"), 1);
+
+        s.apply_status_receipt(&Receipt {
+            status: "read".into(),
+            timestamps: vec![1000],
+            source_id: Some("uuid-ana".into()),
+        });
+        assert_eq!(
+            unread_of(&s, "+351910000001"),
+            0,
+            "source uuid resolvido via alias para o número canónico"
+        );
+
+        s.apply_status_receipt(&Receipt {
+            status: "read".into(),
+            timestamps: vec![3000],
+            source_id: Some("+351910000001".into()),
+        });
+        assert_eq!(
+            unread_of(&s, "grp1"),
+            0,
+            "fallback global incoming encontra a conversa do grupo"
+        );
+        assert_eq!(
+            s.message_clone("grp1", "grp1:3000").unwrap().status.as_deref(),
+            Some("read")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_incoming_messages_read_helper_dedupes_and_is_once_only() {
+        let dir = temp_session("mark-read-helper");
+        let mut s = Store::load(dir.clone());
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("ext1".into()),
+            Some("ext1".into()),
+            msg("ext1:1000", "ext1", "in", "uma", "received"),
+        );
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("ext1".into()),
+            Some("ext1".into()),
+            msg("ext1:2000", "ext1", "in", "duas", "received"),
+        );
+        s.apply_stored_message(
+            "ext1",
+            "Ana",
+            false,
+            Some("+351910000099".into()),
+            Some("+351910000099".into()),
+            msg("ext1:3000", "ext1", "out", "minha", "sent"),
+        );
+        assert_eq!(unread_of(&s, "ext1"), 2);
+
+        // Duplicados, um out e um desconhecido: só as duas incoming contam.
+        let touched = s.mark_incoming_messages_read(&[
+            "ext1:1000".to_string(),
+            "ext1:1000".to_string(),
+            "com.strawberry.signal:ext1:2000".to_string(),
+            "ext1:3000".to_string(),
+            "ext1:9999".to_string(),
+        ]);
+        assert_eq!(touched, vec!["ext1".to_string()]);
+        assert_eq!(unread_of(&s, "ext1"), 0);
+        assert_eq!(
+            s.message_clone("ext1", "ext1:1000").unwrap().status.as_deref(),
+            Some("read")
+        );
+        assert_eq!(
+            s.message_clone("ext1", "ext1:2000").unwrap().status.as_deref(),
+            Some("read")
+        );
+        assert_eq!(
+            s.message_clone("ext1", "ext1:3000").unwrap().status.as_deref(),
+            Some("sent"),
+            "out nunca é marcado lido por este helper"
+        );
+        assert!(s.dirty, "schedule_save quando toca em chats");
+
+        // Segunda passagem (mesmos ids, outra grafia): no-op, floor 0.
+        let touched2 = s.mark_incoming_messages_read(&[
+            "ext1:1000".to_string(),
+            "com.strawberry.signal:ext1:2000".to_string(),
+        ]);
+        assert!(touched2.is_empty(), "já lidas: nada volta a tocar");
+        assert_eq!(unread_of(&s, "ext1"), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1808,6 +2251,87 @@ mod tests {
             1,
             "edit does not create a new message"
         );
+        // SIGNAL2: a edição guarda snapshot da versão anterior (ts original)
+        // + da nova (ts da edição), antes de sobrescrever.
+        let hist: Vec<(&str, i64)> = edited
+            .edit_history
+            .as_ref()
+            .expect("editHistory guardado")
+            .iter()
+            .map(|v| (v.text.as_str(), v.at))
+            .collect();
+        assert_eq!(
+            hist,
+            vec![("para editar", 3000), ("para editar (editado)", 7000)],
+            "editHistory: versão antiga (ts original) + nova (ts da edição)"
+        );
+        // Segunda edição: acrescenta sem duplicar a versão que era atual.
+        let edit2_env = json!({"sourceNumber": "+351910000001", "timestamp": 8000,
+            "editMessage": {"targetSentTimestamp": 3000, "dataMessage": {"timestamp": 8000, "message": "para editar (editado 2)"}}});
+        let n4 = normalize_envelope(&edit2_env, &opts).unwrap();
+        let edited2 = s.apply_edit(&n4).expect("second edit applied");
+        let hist2: Vec<&str> = edited2
+            .edit_history
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| v.text.as_str())
+            .collect();
+        assert_eq!(
+            hist2,
+            vec!["para editar", "para editar (editado)", "para editar (editado 2)"]
+        );
+        // Re-sync/eco (incoming sem edited/histórico) não apaga o histórico.
+        let resync = s.apply_stored_message(
+            "+351910000001",
+            "Ana Martins",
+            false,
+            Some("+351910000001".into()),
+            Some("+351910000001".into()),
+            msg(
+                "+351910000001:3000",
+                "+351910000001",
+                "in",
+                "para editar (editado 2)",
+                "received",
+            ),
+        );
+        assert_eq!(resync.message.edited, Some(true));
+        assert_eq!(resync.message.edit_history.as_ref().unwrap().len(), 3);
+        // Replay pós re-sync: o original recua o texto (merge), reaplicar a
+        // mesma edição não duplica entradas do histórico.
+        s.apply_stored_message(
+            "+351910000001",
+            "Ana Martins",
+            false,
+            Some("+351910000001".into()),
+            Some("+351910000001".into()),
+            msg("+351910000001:3000", "+351910000001", "in", "para editar", "received"),
+        );
+        let replayed = s.apply_edit(&n4).expect("edit replay applied");
+        assert_eq!(replayed.text, "para editar (editado 2)");
+        assert_eq!(
+            replayed.edit_history.as_ref().unwrap().len(),
+            3,
+            "replay da mesma edição não duplica histórico"
+        );
+        // Edição sem alvo local: None, sem inventar mensagem/histórico.
+        let orphan_env = json!({"sourceNumber": "+351910000001", "timestamp": 9000,
+            "editMessage": {"targetSentTimestamp": 9999999, "dataMessage": {"timestamp": 9000, "message": "órfã"}}});
+        let n5 = normalize_envelope(&orphan_env, &opts).unwrap();
+        assert!(s.apply_edit(&n5).is_none());
+        // Persistência: editHistory sobrevive a save/load do bridge-store.json.
+        assert!(s.save_now());
+        let reloaded = Store::load(dir.clone());
+        let stored = reloaded
+            .messages_by_conv
+            .get("+351910000001")
+            .unwrap()
+            .iter()
+            .find(|m| m.id.ends_with(":3000"))
+            .expect("mensagem editada persistida");
+        assert_eq!(stored.edit_history.as_ref().unwrap().len(), 3);
+        assert_eq!(stored.text, "para editar (editado 2)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
