@@ -1,7 +1,7 @@
 {
   "id": "com.strawberry.signal",
   "name": "Signal",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Signal chats extension. In Signal, go to Associated Devices (Linked Devices) and scan the QR code shown in Strawberry. Runs as a single Rust sidecar binary — no Node, Java or signal-cli downloads. Upgrading from 0.3.x requires linking again as a new 'Strawberry' device; your locally stored history is kept.",
   "platform": {
     "name": "Signal",

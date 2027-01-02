@@ -586,6 +586,22 @@ impl Store {
         self.contact_aliases.get(id).cloned()
     }
 
+    fn is_self_identifier(&self, id: &str, my_ids: &[String]) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let canonical = self
+            .contact_aliases
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(id);
+        my_ids.iter().any(|mine| {
+            mine == id
+                || mine == canonical
+                || self.contact_aliases.get(mine).map(String::as_str) == Some(canonical)
+        })
+    }
+
     pub fn is_group_external(&self, external_id: &str) -> bool {
         self.chats
             .get(external_id)
@@ -1396,6 +1412,10 @@ impl Store {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (cid, name) in &contact_ids {
+            // O próprio contacto sincronizado (perfil/ACI) não é uma conversa.
+            if self.is_self_identifier(cid, my_ids) {
+                continue;
+            }
             if !self.chats.contains(cid) {
                 let avatar = self.avatar_urls.get(cid).cloned();
                 self.remember_chat(
@@ -1417,6 +1437,16 @@ impl Store {
         let chat_keys: Vec<String> = self.chats.iter().map(|(k, _)| k.clone()).collect();
         let mut out: Vec<Conversation> = Vec::new();
         for ext in &chat_keys {
+            // Conversas fantasma criadas em versões anteriores a partir do
+            // contacto da própria conta (sem mensagens) deixam de aparecer.
+            if self.is_self_identifier(ext, my_ids)
+                && self
+                    .messages_by_conv
+                    .get(ext)
+                    .is_none_or(|list| list.is_empty())
+            {
+                continue;
+            }
             let chat = self.chats.get(ext).expect("chat").clone();
             // Preview = last visible message (stored preview can predate a
             // later delete/hide).
@@ -2396,6 +2426,37 @@ mod tests {
             .map(|m| m.name.as_str())
             .collect();
         assert_eq!(member_names, vec!["Ana Martins", "Bruno Profile"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversations_skip_self_contact_ghost() {
+        let dir = temp_session("self-ghost");
+        let mut s = Store::load(dir.clone());
+        s.remember_contact(&json!({"uuid": "self-uuid", "name": "Sérgio Gabriel"}));
+        s.remember_contact(
+            &json!({"number": "+351969898075", "uuid": "sofia-uuid", "name": "Sofia"}),
+        );
+        s.apply_stored_message(
+            "+351969898075",
+            "Sofia",
+            false,
+            Some("+351969898075".into()),
+            Some("+351969898075".into()),
+            msg(
+                "+351969898075:1000",
+                "+351969898075",
+                "in",
+                "bom dia",
+                "received",
+            ),
+        );
+        // Versões antigas criavam a conversa fantasma a partir do contacto próprio.
+        let legacy = s.conversations_list(&[], "Eu");
+        assert!(legacy.iter().any(|c| c.external_id == "self-uuid"));
+        let convs = s.conversations_list(&["self-uuid".to_string()], "Eu");
+        assert_eq!(convs.len(), 1, "só a conversa real fica visível");
+        assert_eq!(convs[0].external_id, "+351969898075");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

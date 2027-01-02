@@ -1,6 +1,6 @@
 {
   "name": "strawberry-extension-signal",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "type": "module",
   "description": "Official Strawberry Signal extension (Rust sidecar via presage; legacy Node/signal-cli bridge kept for rollback).",

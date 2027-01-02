@@ -1263,11 +1263,20 @@ const server = createBridgeServer({
           changed = true;
         }
       }
+      const selfOpts = {
+        aliases: contactAliases,
+        myNumber: cli.account,
+        myIds: [cli.accountInfo?.aci, cli.accountInfo?.uuid, cli.accountInfo?.number].filter(Boolean),
+      };
       for (const [number, name] of contacts) {
+        if (isSelfId(number, selfOpts)) continue;
         if (!chats.has(number)) { rememberChat(number, name, false, 0, "", { avatarUrl: avatarUrls.get(number) }); changed = true; }
       }
       if (changed) scheduleSave();
       return [...chats.entries()]
+        .filter(([externalId]) =>
+          !(isSelfId(externalId, selfOpts) && (messagesByConv.get(externalId) ?? []).length === 0),
+        )
         .map(([externalId, c]) => {
           // Preview = última mensagem visível (a guardada no chat pode ser
           // anterior a um delete/hide posterior).

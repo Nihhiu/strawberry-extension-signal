@@ -707,6 +707,7 @@ try {
     return list.some((c) => c.title === "Carla Nova") ? list : null;
   });
   assert.ok(withCarla.some((c) => c.title === "Carla Nova"), "contacto novo via syncMessage aparece sem restart");
+  assert.ok(!withCarla.some((c) => c.externalId === "+351910000099"), "o contacto da própria conta não cria conversa fantasma");
 
   const msgs = await waitFor(async () => {
     const list = await getJson(`/conversations/${encodeURIComponent("+351910000001")}/messages`);
